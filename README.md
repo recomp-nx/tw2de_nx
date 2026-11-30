@@ -76,6 +76,144 @@ On the SD card, into `/switch/tw2de_nx/assets`:
 2. Copy the contents of Disc 2, skipping every file that is already there under the same name.
 3. Copy `default.xexp` from the extracted title update 1 (`disc001/default.xexp`).
 
+Full file tree expected:
+```
+switch
+└── tw2de_nx
+    ├── assets
+    │   ├── Data
+    │   │   ├── 1_rivia_mem.usm
+    │   │   ├── 2_apple_island_mem.usm
+    │   │   ├── 308jaskier.usm
+    │   │   ├── 308radowid.usm
+    │   │   ├── 308saskia.usm
+    │   │   ├── 308triss.usm
+    │   │   ├── 308vernon.usm
+    │   │   ├── 3_wh_chase_mem.usm
+    │   │   ├── 4_letho_mem.usm
+    │   │   ├── 5_final_mem.usm
+    │   │   ├── a2_loop.usm
+    │   │   ├── a3_loop.usm
+    │   │   ├── alchemy.usm
+    │   │   ├── animation.cache
+    │   │   ├── arena_movie.usm
+    │   │   ├── arjan_dead_fb.usm
+    │   │   ├── arjan_lives_fb.usm
+    │   │   ├── bumpers.usm
+    │   │   ├── character.usm
+    │   │   ├── compiledscripts.w2scripts
+    │   │   ├── config
+    │   │   │   └── Release.name
+    │   │   ├── credits.usm
+    │   │   ├── cynthia.usm
+    │   │   ├── de0.w2speech
+    │   │   ├── de0.w2strings
+    │   │   ├── dream_01_letho.usm
+    │   │   ├── dream_02_baltimore.usm
+    │   │   ├── dream_03_peasant.usm
+    │   │   ├── dream_04_dragon.usm
+    │   │   ├── dream_05_iorweth.usm
+    │   │   ├── elf_sex.usm
+    │   │   ├── en0.w2speech
+    │   │   ├── en0.w2strings
+    │   │   ├── es0.w2strings
+    │   │   ├── final1a_loredo_lives.usm
+    │   │   ├── final1b_loredo_dead.usm
+    │   │   ├── final2a_pontar_valley_kaedwen.usm
+    │   │   ├── final2b_pontar_valley_free.usm
+    │   │   ├── final3a_temeria_divided_red_kaed.usm
+    │   │   ├── final3b_temeria_divided_small.usm
+    │   │   ├── final3c_temeria_free.usm
+    │   │   ├── final3d_temeria_redania.usm
+    │   │   ├── final3iorweth_temeria_divided_red_kaed.usm
+    │   │   ├── final4a_mages_killed.usm
+    │   │   ├── final4b_locmuinne_board.usm
+    │   │   ├── final5_jaskier_oxen.usm
+    │   │   ├── forrest.usm
+    │   │   ├── fr0.w2speech
+    │   │   ├── fr0.w2strings
+    │   │   ├── globals
+    │   │   │   └── gui
+    │   │   │       └── savescreens
+    │   │   │           ├── l01.dds
+    │   │   │           ├── l02.dds
+    │   │   │           ├── l03.dds
+    │   │   │           └── l04.dds
+    │   │   ├── henselt_dead_fb.usm
+    │   │   ├── henselt_lives_fb.usm
+    │   │   ├── intro.usm
+    │   │   ├── intro01_cz.usm
+    │   │   ├── intro01_de.usm
+    │   │   ├── intro01_en.usm
+    │   │   ├── intro01_es.usm
+    │   │   ├── intro01_fr.usm
+    │   │   ├── intro01_hu.usm
+    │   │   ├── intro01_it.usm
+    │   │   ├── intro01_pl.usm
+    │   │   ├── intro01_ru.usm
+    │   │   ├── intro01_zh.usm
+    │   │   ├── intro02_cz.usm
+    │   │   ├── intro02_de.usm
+    │   │   ├── intro02_en.usm
+    │   │   ├── intro02_es.usm
+    │   │   ├── intro02_fr.usm
+    │   │   ├── intro02_hu.usm
+    │   │   ├── intro02_it.usm
+    │   │   ├── intro02_pl.usm
+    │   │   ├── intro02_ru.usm
+    │   │   ├── intro02_zh.usm
+    │   │   ├── inventory.usm
+    │   │   ├── iorweth_saskia_fb.usm
+    │   │   ├── it0.w2strings
+    │   │   ├── journal.usm
+    │   │   ├── load_a1_a2_i.usm
+    │   │   ├── load_a1_a2_r.usm
+    │   │   ├── load_a2_a3_i.usm
+    │   │   ├── load_a2_a3_r.usm
+    │   │   ├── load_p_a1.usm
+    │   │   ├── loop.usm
+    │   │   ├── mean_m_d.usm
+    │   │   ├── mean_m_w_iorweth.usm
+    │   │   ├── mean_m_w_roche.usm
+    │   │   ├── mesh.cache
+    │   │   ├── mesh_lod.cache
+    │   │   ├── music.cache
+    │   │   ├── names.pool
+    │   │   ├── nightmare.usm
+    │   │   ├── outro.usm
+    │   │   ├── outro_cz.usm
+    │   │   ├── outro_de.usm
+    │   │   ├── outro_en.usm
+    │   │   ├── outro_es.usm
+    │   │   ├── outro_fr.usm
+    │   │   ├── outro_hu.usm
+    │   │   ├── outro_it.usm
+    │   │   ├── outro_jp.usm
+    │   │   ├── outro_pl.usm
+    │   │   ├── outro_ru.usm
+    │   │   ├── outro_zh.usm
+    │   │   ├── pack0.dzip
+    │   │   ├── pl0.w2strings
+    │   │   ├── prolog_loop.usm
+    │   │   ├── recap.usm
+    │   │   ├── roche_henselt_fb.usm
+    │   │   ├── runn_brig.usm
+    │   │   ├── shader.cache
+    │   │   ├── sounds.cache
+    │   │   ├── staticshader.cache
+    │   │   ├── stennis_dead_fb.usm
+    │   │   ├── stennis_lives_fb.usm
+    │   │   └── texture.cache
+    │   ├── default.xex
+    │   ├── default.xexp
+    │   └── nxeart
+    ├── shaders
+    │   ├── pipeline_list_release.txt
+    │   └── tw2de_variants_release.txt
+    ├── tw2de_nx_o3_lto.nro
+    └── tw2de_nx_o3_lto.sym
+```
+
 To add another audio language, extract its `.w2speech` file (for example `pl0.w2speech`) from an Xbox 360 release. For another text language, search for `.w2strings` file. Files from PC won't work because of endianness.
 Copy them to `switch/tw2de_nx/assets/Data`. Game shouldn't have an issue with detecting Czech, Hungarian, Japanese, Russian, Traditional Chinese files.
 
