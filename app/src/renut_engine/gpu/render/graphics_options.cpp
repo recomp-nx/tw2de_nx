@@ -309,6 +309,16 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
     RenderScale::FromRatio(3, 2, s);
     return s;
   }
+  // tw2de (2026-12-03, a mode's page with a smaller resolution than the scene's: its frames are drawn at its level,
+  // those that are not 3D gameplay too): at a scene wider than 1280 (1600x900, 1920x1080) the 1280x720 targets are
+  // never the scene's own (its G-buffer and finished picture have targets of its size there; tw2/runs/
+  // sc1080b_session.log's "[targets] build" lines): they are the output's, the GUI's and what menus, movies and
+  // loading screens draw into, and keep their size whatever the level (until now they took the frame's level
+  // before the output phase; a frame that is not 3D gameplay was always at level 0). At a scene no wider than 1280
+  // they are the scene's too and take the level; frames that are not 3D gameplay are at level 0 there
+  // (dynamic_resolution.cpp State::flat).
+  if ((scene.drs || sized) && width == 1280 && height == 720 && !DrsSceneOwnsOutput())
+    return {};
   // tw2de (2026-11-07): the output's 1280x720 targets after a scene of another size keep the output's scale.
   if (width == 1280 && height == 720 && tw2de::RenderHeight() != 720)
     return {};

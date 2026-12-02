@@ -7809,12 +7809,24 @@ bool Tw2FinalUpscale(const GuestDevice &device, const ShaderRecord *ps, uint32_t
   static const int32_t sw = REXCVAR_GET(tw2de_scene_width), sh = REXCVAR_GET(tw2de_scene_height);
   w = sw > 0 && sh > 0 ? uint32_t(sw) : 1280u;
   h = sw > 0 && sh > 0 ? uint32_t(sh) : 672u;
-  if (w > 1280 || h > 720)
+  // TW2 (2026-12-03, the modes' pages' resolutions as levels of one scene): "no larger than 1280x720" is asked of
+  // the scene as the console's mode's page has it (its level: DrsPageScale), not of the scene the game made: a
+  // 1280x720 page of a 1920x1080 scene gets the Upscaler for its lowered picture as a 1280x720 scene does. The
+  // pass's target before the output phase is the 1x variant at such a wider scene (graphics_options.cpp
+  // SurfaceRenderScale: its 1280x720 targets are never a level's), so the level's picture has its corner there.
+  if (DrsSized()) {
+    const RenderScale page = DrsPageScale();
+    if (page.Coord(int32_t(w)) > 1280 || page.Coord(int32_t(h)) > 720)
+      return false;
+  } else if (w > 1280 || h > 720) {
     return false;
+  }
   if (DrsSized()) {  // TW2 (2026-11-15): the scene's size in this frame's level's targets (host pixels)
     const RenderScale level = DrsSceneScale();
     w = uint32_t(std::max(level.Coord(int32_t(w)), 1));
     h = uint32_t(std::max(level.Coord(int32_t(h)), 1));
+    if (w > 1280 || h > 720)  // TW2 (2026-12-03): a guard (no frame is above its page's level at a wider scene)
+      return false;
   }
   return Output1080p() || w < 1280 || h < 720;
 }
@@ -8593,9 +8605,12 @@ Fsr3SceneInputs MotionSceneInputsLocked() {
   // TW2 (2026-11-15, FSR 3.1 with dynamic resolution's levels as target sizes): the motion and depth targets (and
   // the picture) have this frame's level's size and are read whole; FSR's own textures are made once, for the full
   // size (the first level's), and it is told each frame's render size (as with the way of 2026-11-07 above).
+  // TW2 (2026-12-03): the largest level of the console's mode (DrsLargestScale: the page's own level at a scene
+  // wider than 1280, where a mode's page with a smaller resolution never draws above it; the first level else, as
+  // before), so the mode's FSR is that of a scene of the page's size. The textures are made again when the mode
+  // changes, as they are for the output's size then.
   if (t.scene_depth && t.scene_depth->scale.Dynamic()) {
-    RenderScale full;
-    full.code = RenderScale::kDrsFirst;
+    const RenderScale full = DrsLargestScale();
     in.max_width = std::max(in.max_width, full.Size(t.scene_depth->width));
     in.max_height = std::max(in.max_height, full.Size(t.scene_depth->height));
   }
@@ -14348,8 +14363,8 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
   push.texture_index = slot;
   push.width = width;
   push.height = height;
-  push.scale_numerator = RenderScale::kNumerators[scale.code];
-  push.scale_denominator = RenderScale::kDenominators[scale.code];
+  push.scale_numerator = scale.Numerator();  // TW2 (2026-12-03): a level's are worked out (render_scale.h)
+  push.scale_denominator = scale.Denominator();
   cmd->setComputePushConstants(0, &push, 0, sizeof(push));  // tw2de: the size (the record worker copies it)
   cmd->dispatch((width + 7) / 8, (height + 7) / 8, 1);
   cmd->barriers(plume::RenderBarrierStage::COPY,
