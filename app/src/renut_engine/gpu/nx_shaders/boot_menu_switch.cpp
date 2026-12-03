@@ -20,13 +20,20 @@
 //   Upscaler       Lanczos (tw2de_renut_upscale_filter 1) or FSR 1 (3) where the picture is enlarged, bilinear (4)
 //                  where it is reduced or kept (2026-11-08: Bilinear is no longer a choice of its own).
 //                  At 1280x720 the upscale draw is 1:1: the row shows Off (bilinear does the copy).
-// tw2de (2026-11-07): the main page is Language, Handheld settings, Docked settings, Achievements, Reset, Start; the
+// tw2de (2026-11-07): the main page is Language, Handheld settings, Docked settings, Achievements, Reset, Start (since
+// 2026-12-02 with Shared graphics settings after Docked settings, see below); the
 // rows above (Frame interval to Upscaler) are on each mode's page, Resolution also 1600x900 and 1920x1080
 // (tw2de_render_height). Docked on a 1080p TV the output is 1920x1080 (render/graphics_options.cpp), except with a
 // 1280x720 scene. The page of the mode the console starts
 // the game in (Reverse-NX's when its overlay rules) is applied; the output follows docking live.
-// Settings file: tw2de_settings.ini next to the NRO, "key = value" lines (language, interval, resolution, aa,
-// upscaler). Applied at every start, over tw2de.toml's values of the same options.
+// tw2de (2026-12-02): Anti-aliasing and Upscaler are no longer on the two modes' pages but on a page of their own,
+// "Shared graphics settings", below Docked settings: one choice for both modes (the user: the page applied is the
+// start's and docking in play does not change it, so FSR 3.1 chosen for the dock alone never ran after docking; one
+// anti-aliasing for both also leaves the pre-pass one set of shader forms). The modes' pages keep Frame interval,
+// Resolution and Dynamic resolution.
+// Settings file: tw2de_settings.ini next to the NRO, "key = value" lines (language, aa, upscaler, and for each
+// mode handheld_ / docked_ interval, resolution, dynres). Applied at every start, over tw2de.toml's values of
+// the same options.
 // tw2de (2026-10-28): an Achievements row opens a page of two lists, the unlocked achievements and all of them
 // (the locked ones dimmed), on the background without the logo. The names come from <user data>/achievements/
 // names.toml, which the game writes at each start from default.xex (backend/achievement_popup.cpp: none before the
@@ -60,6 +67,7 @@
 #include <rex/system/flags.h>  // user_language
 #include <rex/ui/switch_saltynx.h>  // tw2de (2026-11-07): Reverse-NX's mode (BaseMode)
 
+#include "renut_engine/console_mode.h"  // tw2de (2026-12-02): both modes' pages for the run
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // NextToExecutable
 #include "renut_engine/gpu/nx_shaders/early_exit.h"
 #include "renut_engine/gpu/nx_shaders/prepass_screen.h"
@@ -105,12 +113,6 @@ struct Profile {
   // kResolutions. TW2 (2026-11-14): 0 = 1024x576, 1 = 1280x672 (the game's own, the default), 2 = 1280x720,
   // 3 = 1600x900, 4 = 1920x1080 (kResOwn ...).
   int resolution = 1;
-  int aa = 1;         // 0 off, 1 MSAA 2x, 2 MSAA 4x, 3 MSAA 8x, 4 FSR 3.1 (kAaFsr3)
-  // 1 Lanczos (the default), 2 FSR 1: each where the picture is enlarged, bilinear where it is reduced or kept
-  // (render/draw.cpp). 2026-11-08: no Bilinear choice any more (a file's "bilinear" reads as Lanczos).
-  // TW2 (2026-11-14): 0 = bilinear by default: TW2's own last pass scales the scene, with no pass added
-  // (Lanczos at the game's 1280x672 cost 2.6 ms of GPU a frame in handheld: 33.2 -> 35.8 ms, the Tutorial scene).
-  int upscaler = 0;
   // tw2de (2026-11-07): dynamic resolution (tw2de_drs): 0 off, else its lowest height in percent of the
   // Resolution's (tw2de_drs_min; kDynresChoices). 2026-11-08: the player picks the lowest. 2026-11-09: off by
   // default (the defaults are the game's own: FF XIII-2's 1280x720 scene, MSAA 2x, Lanczos, no dynamic resolution).
@@ -124,8 +126,18 @@ struct Settings {
   // TW2 (2026-11-16): the camera's speed left-right and up-down, in percent: set in the game's own Control
   // options (cpu/tw2de_camera_speed.cpp), only kept in this menu's file.
   int camera_x = 100, camera_y = 100;
-  Profile mode[2];    // kHandheld, kDocked: the one of the mode the console starts the game in is applied
+  // kHandheld, kDocked. tw2de (2026-12-02): the frame interval and dynamic resolution of the mode the console is in
+  // rule, in play too (console_mode.h); the Resolution is the one of the mode the console starts the game in.
+  Profile mode[2];
+  // tw2de (2026-12-02): the Shared graphics settings page, for both modes (each mode's own until then).
+  int aa = 1;         // 0 off, 1 MSAA 2x (TW2: FXAA), 2 MSAA 4x, 3 MSAA 8x, 4 FSR 3.1 (kAaFsr3)
+  // 1 Lanczos, 2 FSR 1: each where the picture is enlarged, bilinear where it is reduced or kept
+  // (render/draw.cpp). 2026-11-08: no Bilinear choice any more (a file's "bilinear" reads as Lanczos).
+  // TW2 (2026-11-14): 0 = bilinear by default: TW2's own last pass scales the scene, with no pass added
+  // (Lanczos at the game's 1280x672 cost 2.6 ms of GPU a frame in handheld: 33.2 -> 35.8 ms, the Tutorial scene).
+  int upscaler = 0;
 };
+constexpr int kShared = 2;  // the Shared graphics settings page (after kHandheld and kDocked)
 
 
 struct Language {
@@ -289,6 +301,7 @@ struct Strings {
   const char *note_up_down_tv;  // tw2de (2026-11-07): the Docked page at 1920x1080 (scaled down on a 720p TV)
   const char *sub_footer;
   const char *dynres, *on, *note_dynres;  // tw2de (2026-11-07): the Dynamic resolution row
+  const char *shared, *note_shared;       // tw2de (2026-12-02): the Shared graphics settings row and page
 };
 constexpr Strings kStrings[] = {
     {   // English
@@ -320,6 +333,7 @@ constexpr Strings kStrings[] = {
         "Up / Down: choose \xC2\xB7 Left / Right: change \xC2\xB7 B: back",
         "Dynamic resolution", "On",
         "Lowers the 3D resolution in gameplay (down to the % shown) to keep the frame rate. Off: never.",
+        "Shared graphics settings", "Graphics used in both modes: anti-aliasing and the upscaler.",
     },
     {   // Deutsch
         "Einstellungen", "Sprache", "Bildintervall", "Auflösung", "Kantenglättung",
@@ -350,6 +364,7 @@ constexpr Strings kStrings[] = {
         "Oben / Unten: auswählen \xC2\xB7 Links / Rechts: ändern \xC2\xB7 B: zurück",
         "Dynamische Auflösung", "An",
         "Senkt die 3D-Auflösung im Spiel (bis zum gezeigten %), um die Bildrate zu halten. Aus: nie.",
+        "Gemeinsame Grafikeinstellungen", "Grafik für beide Modi: Kantenglättung und Hochskalierung.",
     },
     {   // Français
         "Paramètres", "Langue", "Intervalle d'image", "Résolution", "Anticrénelage",
@@ -382,6 +397,8 @@ constexpr Strings kStrings[] = {
         "Haut / Bas : choisir \xC2\xB7 Gauche / Droite : modifier \xC2\xB7 B : retour",
         "Résolution dynamique", "Activée",
         "Baisse la résolution 3D en jeu (jusqu'au % indiqué) pour tenir la fréquence d'images. Désactivée : jamais.",
+        "Paramètres graphiques communs",
+        "Graphismes utilisés dans les deux modes : anticrénelage et mise à l'échelle.",
     },
     {   // Español
         "Ajustes", "Idioma", "Intervalo de fotogramas", "Resolución", "Suavizado de bordes",
@@ -413,6 +430,7 @@ constexpr Strings kStrings[] = {
         "Arriba / Abajo: elegir \xC2\xB7 Izquierda / Derecha: cambiar \xC2\xB7 B: volver",
         "Resolución dinámica", "Activada",
         "Baja la resolución 3D en el juego (hasta el % indicado) para mantener los fps. Desactivada: nunca.",
+        "Ajustes gráficos comunes", "Gráficos usados en ambos modos: suavizado de bordes y escalado.",
     },
     {   // Italiano
         "Impostazioni", "Lingua", "Intervallo fotogrammi", "Risoluzione", "Anti-aliasing",
@@ -444,6 +462,7 @@ constexpr Strings kStrings[] = {
         "Su / Giù: scegli \xC2\xB7 Sinistra / Destra: cambia \xC2\xB7 B: indietro",
         "Risoluzione dinamica", "Attivata",
         "Abbassa la risoluzione 3D in gioco (fino alla % indicata) per mantenere il frame rate. Disattivata: mai.",
+        "Impostazioni grafiche comuni", "Grafica usata in entrambe le modalità: anti-aliasing e upscaling.",
     },
     {   // Polski (TW2, 2026-11-14)
         "Ustawienia",
@@ -486,6 +505,8 @@ constexpr Strings kStrings[] = {
         "Dynamiczna rozdzielczość",
         "Włączone",
         "Obniża rozdzielczość 3D w grze (do pokazanego %), by utrzymać liczbę klatek. Wyłączone: nigdy.",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "Wspólne ustawienia grafiki", "Grafika używana w obu trybach: wygładzanie krawędzi i skalowanie.",
     },
     {   // Čeština (TW2, 2026-11-14)
         "Nastavení",
@@ -528,6 +549,8 @@ constexpr Strings kStrings[] = {
         "Dynamické rozlišení",
         "Zapnuto",
         "Snižuje 3D rozlišení při hraní (až na zobrazená %), aby se udržela snímková frekvence. Vypnuto: nikdy.",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "Společná nastavení grafiky", "Grafika použitá v obou režimech: vyhlazování hran a škálování.",
     },
     {   // Magyar (TW2, 2026-11-14)
         "Beállítások",
@@ -570,6 +593,8 @@ constexpr Strings kStrings[] = {
         "Dinamikus felbontás",
         "Be",
         "Játék közben csökkenti a 3D felbontást (a megadott %-ig), hogy tartsa a képkockasebességet. Ki: soha.",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "Közös grafikai beállítások", "Mindkét módban használt grafika: élsimítás és felskálázás.",
     },
     {   // Русский (TW2, 2026-11-14)
         "Настройки",
@@ -612,6 +637,8 @@ constexpr Strings kStrings[] = {
         "Динамическое разрешение",
         "Вкл.",
         "Снижает 3D-разрешение в игре (до указанного %), чтобы удержать частоту кадров. Выкл.: никогда.",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "Общие настройки графики", "Графика для обоих режимов: сглаживание и масштабирование.",
     },
     {   // 日本語 (TW2, 2026-11-14)
         "設定",
@@ -654,6 +681,8 @@ constexpr Strings kStrings[] = {
         "動的解像度",
         "オン",
         "フレームレートを保つため、ゲームプレイ中に3D解像度を下げます(表示の%まで)。オフ:下げません。",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "共通グラフィック設定", "両方のモードで使うグラフィック:アンチエイリアスとアップスケーラー。",
     },
     {   // 繁體中文 (TW2, 2026-11-14; Traditional since 2026-11-15)
         "設定",
@@ -696,6 +725,8 @@ constexpr Strings kStrings[] = {
         "動態解析度",
         "開",
         "在遊戲過程中降低 3D 解析度(最低到所示百分比)以保持幀率。關:從不降低。",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "共用畫面設定", "兩種模式共用的畫面設定:抗鋸齒與放大演算法。",
     },
     {   // Türkçe (TW2, 2026-11-15; tools/ui_texts_tr.py)
         "Ayarlar",
@@ -738,6 +769,8 @@ constexpr Strings kStrings[] = {
         "Dinamik çözünürlük",
         "Açık",
         "Kare hızını korumak için oyun sırasında 3D çözünürlüğü düşürür (gösterilen yüzdeye kadar). Kapalı: hiçbir zaman.",
+        // tw2de (2026-12-02): the Shared graphics settings row and page
+        "Ortak grafik ayarları", "Her iki modda kullanılan grafik ayarları: kenar yumuşatma ve yukarı ölçekleme.",
     },
 };
 
@@ -962,6 +995,7 @@ void BuildChoices() {
         {"menu_note_up_tv", &Strings::note_up_tv}, {"menu_note_up_down_tv", &Strings::note_up_down_tv},
         {"menu_sub_footer", &Strings::sub_footer},
         {"menu_dynres", &Strings::dynres}, {"menu_on", &Strings::on}, {"menu_note_dynres", &Strings::note_dynres},
+        {"menu_shared", &Strings::shared}, {"menu_note_shared", &Strings::note_shared},  // tw2de (2026-12-02)
     };
     for (const Field &f : kFields) {
       auto it = p.port.find(f.key);
@@ -1018,6 +1052,11 @@ bool Load(Settings &s) {
   FILE *f = std::fopen(SettingsPath().c_str(), "r");
   if (!f)
     return false;
+  // tw2de (2026-12-02): "aa" and "upscaler" are the Shared page's (no prefix). A file of before has them for each
+  // mode (handheld_aa, docked_aa, ...): the Handheld page's then, the Docked page's where the file has only that one,
+  // and FSR 3.1 when either page had it; a line without a prefix, when the file has one, goes before them.
+  int old_aa[2] = {-1, -1}, old_upscaler[2] = {-1, -1};
+  bool shared_aa = false, shared_upscaler = false;
   char line[256];
   while (std::fgets(line, sizeof(line), f)) {
     const std::string l = Trim(line);
@@ -1045,12 +1084,37 @@ bool Load(Settings &s) {
     // tw2de (2026-11-07): "handheld_aa", "docked_aa", ...; a key without the prefix (the files before the two
     // pages) sets both modes.
     int first = kHandheld, last = kDocked;
+    bool prefixed = false;
     for (int m = 0; m < 2; m++) {
       const std::string prefix = std::string(kModeKeys[m]) + "_";
       if (key.compare(0, prefix.size(), prefix) == 0) {
         key = key.substr(prefix.size());
         first = last = m;
+        prefixed = true;
       }
+    }
+    if (key == kAaKey) {  // TW2: "antialiasing"
+      const int aa = kGameVideoFixed ? (value == "fsr3" ? kAaFsr3 : value == "off" ? 0 : 1)  // TW2: Off, FXAA (1), FSR 3.1
+                     : value == "smaa" ? 1 : IndexOf(kAaKeys, kAaCount, value, -1);  // "smaa": the removed option (MSAA 2x)
+      if (aa < 0) {
+        // unknown: the default stays
+      } else if (prefixed) {
+        old_aa[first] = aa;
+      } else {
+        s.aa = aa;
+        shared_aa = true;
+      }
+      continue;
+    }
+    if (key == kUpscalerKey) {  // TW2: "scaling" (a file's old "upscaler = lanczos" had no effect there)
+      const int upscaler = value == "fsr1" ? 2 : kGameVideoFixed && value == "bilinear" ? 0 : 1;  // tw2de (2026-11-08): "bilinear" and "off" (older files) are Lanczos
+      if (prefixed) {
+        old_upscaler[first] = upscaler;
+      } else {
+        s.upscaler = upscaler;
+        shared_upscaler = true;
+      }
+      continue;
     }
     for (int m = first; m <= last; m++) {
       Profile &p = s.mode[m];
@@ -1058,17 +1122,26 @@ bool Load(Settings &s) {
         p.interval = std::clamp(std::atoi(value.c_str()), 1, 4);
       } else if (key == kResolutionKey) {  // TW2: "scene" (an old file's "resolution = 1280x720" meant the game's own)
         p.resolution = std::min(IndexOf(kResolutions, kResolutionCount, value, 1), kResolutionMenuCount - 1);
-      } else if (key == kAaKey) {
-        p.aa = kGameVideoFixed ? (value == "fsr3" ? kAaFsr3 : value == "off" ? 0 : 1)  // TW2: Off, FXAA (1), FSR 3.1
-               : value == "smaa" ? 1 : IndexOf(kAaKeys, kAaCount, value, p.aa);  // "smaa": the removed option (MSAA 2x)
-      } else if (key == kUpscalerKey) {  // TW2: "scaling" (a file's old "upscaler = lanczos" had no effect there)
-        p.upscaler = value == "fsr1" ? 2 : kGameVideoFixed && value == "bilinear" ? 0 : 1;  // tw2de (2026-11-08): "bilinear" and "off" (older files) are Lanczos
       } else if (key == "dynres") {
         p.dynres = DynresFromText(value);  // tw2de (2026-11-07; a percent since 2026-11-08)
       }
     }
   }
   std::fclose(f);
+  if (!shared_aa) {
+    if (old_aa[kHandheld] == kAaFsr3 || old_aa[kDocked] == kAaFsr3)
+      s.aa = kAaFsr3;
+    else if (old_aa[kHandheld] >= 0)
+      s.aa = old_aa[kHandheld];
+    else if (old_aa[kDocked] >= 0)
+      s.aa = old_aa[kDocked];
+  }
+  if (!shared_upscaler) {
+    if (old_upscaler[kHandheld] >= 0)
+      s.upscaler = old_upscaler[kHandheld];
+    else if (old_upscaler[kDocked] >= 0)
+      s.upscaler = old_upscaler[kDocked];
+  }
   return true;
 }
 
@@ -1087,14 +1160,16 @@ void Save(const Settings &s) {
                "camera_speed_x = %d\n"
                "camera_speed_y = %d\n",
                g_choices[s.language].key.c_str(), s.camera_x, s.camera_y);
+  // tw2de (2026-12-02): the Shared page's (no prefix).
+  std::fprintf(f, "%s = %s\n%s = %s\n", kAaKey,
+               kGameVideoFixed ? (s.aa == kAaFsr3 ? "fsr3" : s.aa == 0 ? "off" : "fxaa") : kAaKeys[s.aa], kUpscalerKey,
+               kUpscalerKeys[std::clamp(s.upscaler, 0, 2)]);
   for (int m = 0; m < 2; m++) {
     const Profile &p = s.mode[m];
     const char *k = kModeKeys[m];
     const std::string dynres = p.dynres ? std::to_string(p.dynres) : std::string("off");
-    std::fprintf(f, "%s_interval = %d\n%s_%s = %s\n%s_%s = %s\n%s_%s = %s\n%s_dynres = %s\n", k,
-                 p.interval, k, kResolutionKey, kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)], k, kAaKey,
-                 kGameVideoFixed ? (p.aa == kAaFsr3 ? "fsr3" : p.aa == 0 ? "off" : "fxaa") : kAaKeys[p.aa], k, kUpscalerKey,
-                 kUpscalerKeys[std::clamp(p.upscaler, 0, 2)], k, dynres.c_str());
+    std::fprintf(f, "%s_interval = %d\n%s_%s = %s\n%s_dynres = %s\n", k, p.interval, k, kResolutionKey,
+                 kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)], k, dynres.c_str());
   }
   std::fclose(f);
   std::remove(path.c_str());
@@ -1106,16 +1181,17 @@ void Save(const Settings &s) {
 // always; at 1280x720 and 1600x900 docked only, where a 1080p TV gets a 1920x1080 output the picture is upscaled to
 // (1280x720: by the scan-out, backend/present.cpp; 1600x900: by the game's upscale draw); at 1920x1080 never.
 // tw2de (2026-11-08): and with dynamic resolution at every resolution (the lowered picture is enlarged).
-bool UpscalerUsable(const Profile &p, int mode) {
+// tw2de (2026-12-02): 'aa' the Shared page's.
+bool UpscalerUsable(int aa, const Profile &p, int mode) {
   // TW2 (2026-11-14): TW2's last pass scales the scene to the output; the Upscaler takes that over for a
   // scene no larger than 1280x720 (1024x576 and the game's own 1280x672, which even a 1280x720 output enlarges).
   // TW2 (2026-11-15, the user: no Upscaler choice at 1280x720 with dynamic resolution): the lowered picture is
   // enlarged with the Upscaler too (draw.cpp Tw2FinalUpscale), so 1280x720 has the row in hand as well then.
   if (kGameVideoFixed)
-    return p.aa != kAaFsr3 &&  // TW2 (2026-11-15): FSR 3.1 upscales itself
+    return aa != kAaFsr3 &&  // TW2 (2026-11-15): FSR 3.1 upscales itself
            (p.resolution <= kResOwn ||
             (p.resolution == kRes720 && (mode == kDocked || p.dynres != 0)));  // 1280x720 alone: on a 1080p TV only
-  return p.aa != 4 &&
+  return aa != kAaFsr3 &&
          (p.resolution == 0 || p.dynres != 0 || (mode == 1 && (p.resolution == 1 || p.resolution == 2)));
 }
 
@@ -1130,11 +1206,12 @@ bool DockedNow() {
 
 // tw2de (2026-11-21): which anti-aliasing the two modes' pages ask for: bit 0 a page with FSR 3.1, bit 1 one without
 // (-1: Apply not run). The shader pre-pass compiles for both pages, not only the one this start applies.
+// tw2de (2026-12-02): one anti-aliasing for both modes now (the Shared page): 1 with FSR 3.1, 2 without, never 3.
 int g_fsr3_modes = -1;
 
 void Apply(const Settings &settings) {
-  g_fsr3_modes = ((settings.mode[kHandheld].aa == kAaFsr3 || settings.mode[kDocked].aa == kAaFsr3) ? 1 : 0) |
-                 ((settings.mode[kHandheld].aa != kAaFsr3 || settings.mode[kDocked].aa != kAaFsr3) ? 2 : 0);
+  g_fsr3_modes = settings.aa == kAaFsr3 ? 1 : 2;
+  const int aa = settings.aa;
   const bool docked = DockedNow();
   const Profile &s = settings.mode[docked ? kDocked : kHandheld];
   const Choice &language = g_choices[settings.language];
@@ -1145,36 +1222,70 @@ void Apply(const Settings &settings) {
   REXCVAR_SET(tw2de_camera_percent_x, int32_t(settings.camera_x));  // TW2 (2026-11-16)
   REXCVAR_SET(tw2de_camera_percent_y, int32_t(settings.camera_y));
   REXCVAR_SET(tw2de_render_720p, false);
+  // tw2de (2026-12-03, as FNXF XIII-2; the user: "change steps in TW2DE to match how it works in XIII-2"): the
+  // game's scene is made once, so it is the larger of the two pages' resolutions (the rows are in the order of their
+  // sizes); the page with the smaller one draws its level of it (render/dynamic_resolution.cpp: 1280x720 of
+  // 1920x1080 is level 20; the game's own 1280x672 next to a larger row is the nearest level in pixels, 1248x702).
+  // It was this page's resolution for the whole run.
+  const int scene_row = std::clamp(
+      std::max(settings.mode[kHandheld].resolution, settings.mode[kDocked].resolution), 0, kResolutionCount - 1);
   if (kGameVideoFixed && !kGameResolutionFixed && REXCVAR_GET(tw2de_scene_width) == 0) {
     // TW2 (2026-11-14): the game's viewport at the row's size; the "1280x720" row is the game's own (0: untouched).
     // A size set in the toml (a test) is left alone.
-    const int row = std::clamp(s.resolution, 0, kResolutionCount - 1);
-    REXCVAR_SET(tw2de_scene_width, kSceneWidths[row]);
-    REXCVAR_SET(tw2de_scene_height, kSceneHeights[row]);
+    REXCVAR_SET(tw2de_scene_width, kSceneWidths[scene_row]);
+    REXCVAR_SET(tw2de_scene_height, kSceneHeights[scene_row]);
   }
   REXCVAR_SET(tw2de_render_height, 720);  // TW2: the host's "render height" stays the output's (RenderHeight() stub)  // tw2de (2026-11-07): up to 1920x1080
-  REXCVAR_SET(tw2de_diag_msaa_off, !kGameVideoFixed && (s.aa == 0 || s.aa == kAaFsr3));  // FSR 3.1: single-sampled
-  REXCVAR_SET(tw2de_fsr3, int32_t(s.aa == kAaFsr3));  // TW2 (2026-11-15): TW2's too
+  REXCVAR_SET(tw2de_diag_msaa_off, !kGameVideoFixed && (aa == 0 || aa == kAaFsr3));  // FSR 3.1: single-sampled
+  REXCVAR_SET(tw2de_fsr3, int32_t(aa == kAaFsr3));  // TW2 (2026-11-15): TW2's too
   if (kGameVideoFixed)
-    REXCVAR_SET(tw2de_fxaa, s.aa != 0);  // TW2 (2026-11-15): Off: the last pass without its FXAA
-  REXCVAR_SET(tw2de_msaa_samples, kAaSamples[s.aa]);
+    REXCVAR_SET(tw2de_fxaa, aa != 0);  // TW2 (2026-11-15): Off: the last pass without its FXAA
+  REXCVAR_SET(tw2de_msaa_samples, kAaSamples[aa]);
   // The Upscaler where it means something (UpscalerUsable), else bilinear (a 1:1 or downscaling draw: render/draw.cpp
   // uses the bilinear shader for those anyway).
-  const int32_t filter = !UpscalerUsable(s, docked ? kDocked : kHandheld) ? 4
-                         : s.upscaler == 2 ? 3 : kGameVideoFixed && s.upscaler == 0 ? 4 : 1;
+  // tw2de (2026-12-02, from FNXF XIII-2): the modes' pages follow the console in play (renut_engine/console_mode.h:
+  // the mode is read once a frame; its page's frame interval and dynamic resolution rule from that frame on,
+  // render/dynamic_resolution.cpp). Anti-aliasing and the Upscaler are the Shared page's. So the Upscaler where it
+  // means something in either mode (the option is read once); where nothing is enlarged the last pass is the game's
+  // own (draw.cpp Tw2FinalUpscale decides each frame by the sizes).
+  // tw2de (2026-12-03): each page's own resolution now (it follows the mode too).
+  auto usable_in = [&](int mode) { return UpscalerUsable(aa, settings.mode[mode], mode); };
+  const bool usable = usable_in(kHandheld) || usable_in(kDocked);
+  const int32_t filter = !usable ? 4 : settings.upscaler == 2 ? 3 : kGameVideoFixed && settings.upscaler == 0 ? 4 : 1;
   REXCVAR_SET(tw2de_renut_upscale_filter, filter);
   // TW2 (2026-11-15): with FSR 3.1 too (draw.cpp MotionSceneInputsLocked: its inputs at the level's size).
   const bool drs = s.dynres != 0;
   REXCVAR_SET(tw2de_drs, int32_t(drs));  // TW2 (2026-11-14): open in TW2 too  // tw2de (2026-11-07): render/dynamic_resolution.cpp
   if (drs)
     REXCVAR_SET(tw2de_drs_min, int32_t(s.dynres));  // tw2de (2026-11-08): the lowest height the player chose
-  REXLOG_INFO("[menu] settings ({} mode): language {} (Xbox language {}), frame interval {}, resolution {}, "
-              "anti-aliasing {}, upscaler {} (tw2de_renut_upscale_filter {}), dynamic resolution {}",
-              docked ? "docked" : "handheld", language.key, language.xbox, s.interval,
-              kResolutions[std::clamp(s.resolution, 0, kResolutionCount - 1)],
-              kGameVideoFixed && s.aa != kAaFsr3 ? (s.aa == 0 ? "off" : "FXAA") : kAa[s.aa],
-              s.aa == kAaFsr3 ? "FSR 3.1" : !UpscalerUsable(s, docked ? kDocked : kHandheld) ? "bilinear" : kUpscalers[s.upscaler],
-              filter, drs ? fmt::format("down to {}%", s.dynres) : std::string("off"));
+  // tw2de (2026-12-02): both pages for the run (tw2de_drs and tw2de_drs_min above are the start mode's, read only
+  // without them).
+  auto page = [&](const Profile &p) {
+    tw2de::console_mode::Page out;
+    out.interval = p.interval;
+    // tw2de (2026-12-03): the page's resolution (the game's own row: 1280x672).
+    const int row = std::clamp(p.resolution, 0, kResolutionCount - 1);
+    out.width = kSceneWidths[row] ? kSceneWidths[row] : 1280;
+    out.height = kSceneHeights[row] ? kSceneHeights[row] : 672;
+    out.dynres = p.dynres;
+    return out;
+  };
+  tw2de::console_mode::SetPages(page(settings.mode[kHandheld]), page(settings.mode[kDocked]), docked);
+  REXLOG_INFO("[menu] settings ({} mode now): language {} (Xbox language {}), the scene {} (the larger of the two "
+              "pages' resolutions), anti-aliasing {}, upscaler {} (tw2de_renut_upscale_filter {})",
+              docked ? "docked" : "handheld", language.key, language.xbox, kResolutions[scene_row],
+              kGameVideoFixed && aa != kAaFsr3 ? (aa == 0 ? "off" : "FXAA") : kAa[aa],
+              aa == kAaFsr3 ? "FSR 3.1" : !usable ? "bilinear" : kUpscalers[std::clamp(settings.upscaler, 0, 2)], filter);
+  for (int m = 0; m < 2; ++m) {
+    const Profile &p = settings.mode[m];
+    const char *resolution = kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)];
+    if (p.dynres)
+      REXLOG_INFO("[menu] {} page: frame interval {}, resolution {}, dynamic resolution down to {}%", kModeKeys[m],
+                  p.interval, resolution, p.dynres);
+    else
+      REXLOG_INFO("[menu] {} page: frame interval {}, resolution {}, dynamic resolution off", kModeKeys[m],
+                  p.interval, resolution);
+  }
 }
 
 // tw2de (2026-10-28): the achievement lists' data (see the top of the file).
@@ -1341,10 +1452,15 @@ std::string IntervalText(const Strings &t, int n) {
   return text;
 }
 
-enum Row { kRowLanguage, kRowHandheld, kRowDocked, kRowAchievements, kRowReset, kRowStart, kRowCount };
+enum Row { kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowAchievements, kRowReset, kRowStart, kRowCount };
 // tw2de (2026-11-07): the rows of a mode's settings page.
+// tw2de (2026-12-02): a mode's page has Frame interval, Resolution and Dynamic resolution; the Shared page
+// (kShared) Anti-aliasing and Upscaler.
 enum SubRow { kSubInterval, kSubResolution, kSubAa, kSubUpscaler, kSubDynres };
-int SubRowCount(int) { return 5; }
+constexpr SubRow kModeRows[] = {kSubInterval, kSubResolution, kSubDynres};
+constexpr SubRow kSharedRows[] = {kSubAa, kSubUpscaler};
+int SubRowCount(int sub) { return sub == kShared ? 2 : 3; }
+SubRow SubRowAt(int sub, int index) { return sub == kShared ? kSharedRows[index] : kModeRows[index]; }
 
 // Returns false when the software was closed from HOME.
 bool ShowMenu(Settings &s, PadState &pad) {
@@ -1366,6 +1482,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
     Framebuffer &fb = sfb.fb;
     int selected = kRowLanguage;  // the first row (not "Start the game": A held at start opens the menu)
     // tw2de (2026-11-07): a mode's settings page open (kHandheld / kDocked), -1 none; its selected row.
+    // tw2de (2026-12-02): or kShared, the Shared graphics settings page.
     int sub = -1, sub_selected = 0;
     int docked_now = DockedNow() ? kDocked : kHandheld;
     // tw2de (2026-10-28): 0 the settings, 1 the achievements page (its two lists), 2 a list (list_all: every one).
@@ -1416,7 +1533,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
       if (sub >= 0) {
         if (down & HidNpadButton_Plus)
           break;
-        Profile &p = s.mode[sub];
+        Profile &p = s.mode[sub == kShared ? kHandheld : sub];  // (a mode's rows only: the Shared page has none of them)
         const int n = SubRowCount(sub);
         if (down & HidNpadButton_AnyUp)
           sub_selected = (sub_selected + n - 1) % n;
@@ -1424,7 +1541,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
           sub_selected = (sub_selected + 1) % n;
         const int step = (down & HidNpadButton_AnyRight) ? 1 : (down & HidNpadButton_AnyLeft) ? -1 : 0;
         if (step) {
-          switch (sub_selected) {
+          switch (SubRowAt(sub, sub_selected)) {
           case kSubInterval: p.interval = (p.interval - 1 + 4 + step) % 4 + 1; break;
           case kSubResolution:
             if (kGameResolutionFixed)
@@ -1432,23 +1549,27 @@ bool ShowMenu(Settings &s, PadState &pad) {
             [[fallthrough]];
           default: break;
           }
-          switch (kGameResolutionFixed && sub_selected == kSubResolution ? -1 : sub_selected) {
+          // tw2de (2026-12-02): by the page's row (SubRowAt: the Shared page's rows are not a mode's), not its index.
+          switch (kGameResolutionFixed && SubRowAt(sub, sub_selected) == kSubResolution ? -1
+                                                                                         : int(SubRowAt(sub, sub_selected))) {
           case kSubResolution: p.resolution = (std::min(p.resolution, kResolutionMenuCount - 1) + kResolutionMenuCount + step) %
                                              kResolutionMenuCount; break;
           case kSubAa:
             if (kGameVideoFixed) {
               // TW2 (2026-11-15): Off, FXAA, FSR 3.1, in a ring.
               static constexpr int kTw2Aa[] = {0, 1, kAaFsr3};
-              const int at = p.aa == kAaFsr3 ? 2 : p.aa == 0 ? 0 : 1;
-              p.aa = kTw2Aa[(at + 3 + step) % 3];
+              const int at = s.aa == kAaFsr3 ? 2 : s.aa == 0 ? 0 : 1;
+              s.aa = kTw2Aa[(at + 3 + step) % 3];
             }
             else
-              p.aa = (p.aa + kAaCount + step) % kAaCount;
+              s.aa = (s.aa + kAaCount + step) % kAaCount;
             break;
           case kSubUpscaler:
-            if (UpscalerUsable(p, sub))
-              p.upscaler = kGameVideoFixed ? (std::clamp(p.upscaler, 0, 2) + 3 + step) % 3  // TW2: bilinear too
-                                           : p.upscaler == 2 ? 1 : 2;  // tw2de (2026-11-08): Lanczos or FSR 1
+            // tw2de (2026-12-02): for both modes: changed whatever one mode's resolution makes of it (it is used
+            // where the picture is enlarged); not with FSR 3.1, which upscales itself.
+            if (s.aa != kAaFsr3)
+              s.upscaler = kGameVideoFixed ? (std::clamp(s.upscaler, 0, 2) + 3 + step) % 3  // TW2: bilinear too
+                                           : s.upscaler == 2 ? 1 : 2;  // tw2de (2026-11-08): Lanczos or FSR 1
             break;
           case kSubDynres:  // tw2de (2026-11-07; the lowest height since 2026-11-08)
             p.dynres = kDynresChoices[(DynresIndex(p.dynres) + kDynresCount + step) % kDynresCount];
@@ -1496,8 +1617,9 @@ bool ShowMenu(Settings &s, PadState &pad) {
       if ((down & HidNpadButton_Plus) || ((down & HidNpadButton_A) && selected == kRowStart))
         break;
       // tw2de (2026-11-07): a mode's settings page.
-      if ((down & HidNpadButton_A) && (selected == kRowHandheld || selected == kRowDocked)) {
-        sub = selected == kRowHandheld ? kHandheld : kDocked;
+      // tw2de (2026-12-02): or the Shared graphics settings page.
+      if ((down & HidNpadButton_A) && (selected == kRowHandheld || selected == kRowDocked || selected == kRowShared)) {
+        sub = selected == kRowHandheld ? kHandheld : selected == kRowDocked ? kDocked : kShared;
         sub_selected = 0;
         dirty = true;
       }
@@ -1540,46 +1662,46 @@ bool ShowMenu(Settings &s, PadState &pad) {
       if (have_fb && drawn < 2 && sub >= 0) {
         // tw2de (2026-11-07): a mode's settings page.
         const Strings &t = g_choices[s.language].strings;
-        const Profile &p = s.mode[sub];
         MenuText m;
-        m.title = sub == kDocked ? t.docked : t.handheld;
-        m.rows.push_back({t.interval, IntervalText(t, p.interval), true});
-        m.rows.push_back({t.resolution,
-                          kGameResolutionFixed ? "1280x672" : kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)],
-                          !kGameResolutionFixed});
-        m.rows.push_back({t.aa, kGameVideoFixed && p.aa != 0 ? (p.aa == kAaFsr3 ? kAa[kAaFsr3] : "FXAA") : p.aa == 0 ? t.off : kAa[p.aa],
-                          true});
-        const char *upscaler = kGameVideoFixed && p.upscaler == 0 ? t.bilinear : kUpscalers[p.upscaler == 2 ? 2 : 1];
-        const bool usable = UpscalerUsable(p, sub);
-        m.rows.push_back({t.upscaler,
-                          p.aa == kAaFsr3 ? kAa[kAaFsr3]
-                          : usable        ? upscaler
-                          : p.resolution == kRes720 ? t.off
-                                              : t.bilinear,
-                          usable});
-        // tw2de (2026-11-07): off, or the range from its lowest height (2026-11-08).
-        // TW2 (2026-11-15): with FSR 3.1 too (it was off with it: fsr3.cpp takes each level's render size now).
-        m.rows.push_back({t.dynres, p.dynres ? std::to_string(p.dynres) + "% \xE2\x80\x93 100%" : std::string(t.off),
-                          true});
+        if (sub == kShared) {
+          // tw2de (2026-12-02): the Shared graphics settings page: Anti-aliasing and Upscaler, for both modes. The
+          // Upscaler row no longer follows one mode's resolution (Off / Bilinear where that mode would not enlarge the
+          // picture: note_up_720, note_up_hi, note_up_tv and note_up_down_tv are not shown any more); its note says
+          // where it is used.
+          m.title = t.shared;
+          m.rows.push_back({t.aa,
+                            kGameVideoFixed && s.aa != 0 ? (s.aa == kAaFsr3 ? kAa[kAaFsr3] : "FXAA")
+                            : s.aa == 0                  ? t.off
+                                                         : kAa[s.aa],
+                            true});
+          const char *upscaler = kGameVideoFixed && s.upscaler == 0 ? t.bilinear : kUpscalers[s.upscaler == 2 ? 2 : 1];
+          m.rows.push_back({t.upscaler, s.aa == kAaFsr3 ? kAa[kAaFsr3] : upscaler, s.aa != kAaFsr3});
+        } else {
+          const Profile &p = s.mode[sub];
+          m.title = sub == kDocked ? t.docked : t.handheld;
+          m.rows.push_back({t.interval, IntervalText(t, p.interval), true});
+          m.rows.push_back({t.resolution,
+                            kGameResolutionFixed ? "1280x672" : kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)],
+                            !kGameResolutionFixed});
+          // tw2de (2026-11-07): off, or the range from its lowest height (2026-11-08).
+          // TW2 (2026-11-15): with FSR 3.1 too (it was off with it: fsr3.cpp takes each level's render size now).
+          m.rows.push_back({t.dynres, p.dynres ? std::to_string(p.dynres) + "% \xE2\x80\x93 100%" : std::string(t.off),
+                            true});
+        }
         m.selected = sub_selected;
-        switch (sub_selected) {
+        switch (SubRowAt(sub, sub_selected)) {
         case kSubInterval: m.note = t.note_interval; break;
-        case kSubResolution:
+        case kSubResolution: {
+          const Profile &p = s.mode[sub];
           m.note = p.resolution == kRes1080 ? t.note_res_1080 : p.resolution == kRes900 ? t.note_res_900
                    : p.resolution == kRes720 ? kRes720Notes[std::clamp(g_choices[s.language].base, 0, kLanguageCount - 1)]
                    : p.resolution ? t.note_res_720 : t.note_res_576;
           break;
-        case kSubAa: m.note = p.aa == 0 ? t.note_aa_off : p.aa == kAaFsr3 ? t.note_aa_fsr3 : t.note_aa_msaa; break;
+        }
+        case kSubAa: m.note = s.aa == 0 ? t.note_aa_off : s.aa == kAaFsr3 ? t.note_aa_fsr3 : t.note_aa_msaa; break;
         case kSubUpscaler:
-          if (p.aa == kAaFsr3)
-            m.note = t.note_up_fsr3;
-          else if (!usable)
-            m.note = p.resolution == kRes720 ? t.note_up_720 : sub == kDocked ? t.note_up_down_tv : t.note_up_hi;
-          else
-            m.note = std::string(p.upscaler == 2 ? t.note_up_fsr1 : kGameVideoFixed && p.upscaler == 0 ? t.note_up_bilinear
-                                                                                              : t.note_up_lanczos) +
-                     // TW2: only 1280x720 without dynamic resolution needs a 1080p TV for it
-                     (p.resolution == kRes720 && p.dynres == 0 ? t.note_up_tv : "");
+          m.note = s.aa == kAaFsr3 ? t.note_up_fsr3 : s.upscaler == 2 ? t.note_up_fsr1
+                   : kGameVideoFixed && s.upscaler == 0 ? t.note_up_bilinear : t.note_up_lanczos;
           break;
         case kSubDynres: m.note = t.note_dynres; break;
         default: break;
@@ -1653,6 +1775,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
         m.rows.push_back({t.language, g_choices[s.language].name, true});
         m.rows.push_back({t.handheld, "", true});  // tw2de (2026-11-07)
         m.rows.push_back({t.docked, "", true});
+        m.rows.push_back({t.shared, "", true});  // tw2de (2026-12-02)
         m.rows.push_back({g_choices[s.language].ach.row, "", true});  // tw2de (2026-10-28)
         m.rows.push_back({t.reset, "", true});
         m.rows.push_back({t.start, "", true});
@@ -1665,6 +1788,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
         case kRowDocked:
           m.note = std::string(t.note_docked) + (docked_now == kDocked ? t.current : "");
           break;
+        case kRowShared: m.note = t.note_shared; break;  // tw2de (2026-12-02)
         case kRowAchievements: m.note = g_choices[s.language].ach.note_row; break;
         case kRowReset: m.note = t.note_reset; break;
         default: m.note = t.note_start; break;

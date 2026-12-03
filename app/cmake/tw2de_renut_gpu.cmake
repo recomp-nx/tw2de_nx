@@ -75,6 +75,7 @@ add_library(tw2de_renut_gpu OBJECT
     # tw2de (2026-10-19, latency batch 3): the display's refresh for the frame limiter (it reads the presents' fences)
     "${CMAKE_SOURCE_DIR}/src/renut_engine/display_sync.cpp"
     "${CMAKE_SOURCE_DIR}/src/renut_engine/frame_interval.cpp"  # tw2de (2026-10-25)
+    "${CMAKE_SOURCE_DIR}/src/renut_engine/console_mode.cpp"  # tw2de (2026-12-02): the console's mode in play
     "${CMAKE_SOURCE_DIR}/src/renut_engine/frame_timing.cpp"  # tw2de (2026-11-05, tw2de_diag_vsync_timing)
     "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/frame_stats.cpp")
 target_include_directories(tw2de_renut_gpu PRIVATE
