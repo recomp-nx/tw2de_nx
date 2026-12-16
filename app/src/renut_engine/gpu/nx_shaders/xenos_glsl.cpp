@@ -19,7 +19,7 @@ namespace renut::nxs {
 
 namespace {
 // Bump when the translation changes in a way the header's text does not show (shader_recompiler.cpp).
-constexpr uint64_t kTranslatorVersion = 14;  // 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
+constexpr uint64_t kTranslatorVersion = 15;  // 15: tw2de_pred_select knows its branch's predicate inside it (2026-12-16, from mf2_nx); 14 (2026-11-15): the previous-frame textures of a vertex shader (MotionVectorPass); 13: as 11 again (12, 2026-11-15, made the motion vectors a run-time switch as in the FNXF games: +2.9 ms of GPU a frame at the default settings, taken back); 11: motion from pixel shaders with two colour outputs, the previous constants' range (2026-11-15); 10: no pred-select pass on the Switch (2026-11-12)
                                             // 4: the old deko3d passes (2026-10-23); 5: MotionVectorPass (2026-11-06);
                                             // 6: the bound 2D fetches' descriptor word (dynamic resolution, 2026-11-07)
 }  // namespace

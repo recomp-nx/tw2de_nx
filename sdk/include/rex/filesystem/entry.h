@@ -23,6 +23,24 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
 
+#include <mutex>
+
+namespace rex::filesystem {
+
+// tw2de (2026-12-16, from mf2_nx): the file system's own lock (the virtual file system, its devices and their entry
+// trees), in place of the global critical region they took before. Resolving a path there can read the SD card (an
+// entry not in memory yet: a stat, then a listing of its whole directory) while holding that region, and every other
+// thread that takes it (the kernel's waits and events among them) stops behind the read: in mf2_nx the audio thread
+// stopped for 30-80 ms at each such load and the audio output ran dry (its audio_diag_stalls, run au2). Nothing in the
+// file system takes the global critical region, so the two never nest the other way round.
+class fs_critical_region {
+ public:
+  static std::recursive_mutex& mutex();
+  inline std::unique_lock<std::recursive_mutex> Acquire() { return std::unique_lock<std::recursive_mutex>(mutex()); }
+};
+
+}  // namespace rex::filesystem
+
 namespace rex::system {
 class KernelState;
 class XFile;
@@ -151,7 +169,7 @@ class Entry {
     return X_STATUS_NOT_SUPPORTED;
   }
 
-  rex::thread::global_critical_region global_critical_region_;
+  rex::filesystem::fs_critical_region global_critical_region_;  // tw2de (2026-12-16): the file system's lock
   Device* device_;
   Entry* parent_;
   std::string path_;

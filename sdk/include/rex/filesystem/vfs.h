@@ -49,7 +49,7 @@ class VirtualFileSystem {
                     FileAction* out_action);
 
  private:
-  rex::thread::global_critical_region global_critical_region_;
+  rex::filesystem::fs_critical_region global_critical_region_;  // tw2de (2026-12-16): the file system's lock
   std::vector<std::unique_ptr<Device>> devices_;
   std::unordered_map<std::string, std::string> symlinks_;
 

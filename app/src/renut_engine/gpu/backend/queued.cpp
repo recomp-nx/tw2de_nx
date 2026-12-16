@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/backend/lookahead.h"  // TW2 (2026-11-14, tw2de_lookahead)
 #include "renut_engine/gpu/render/texture_layout.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
+#include "tw2de_once.h"  // tw2de (2026-12-16)
 #include "renut_engine/gpu/line_compare.h"
 
 // tw2de (2026-10-20, from sa2-nx): see SnapshotKind below.
@@ -423,33 +424,33 @@ uint64_t g_chain_vs_dirty = ~uint64_t(0), g_chain_ps_dirty = ~uint64_t(0);
 uint64_t g_chain_seq = 0;
 
 bool DeltasOn() {
-  static const bool on = REXCVAR_GET(tw2de_renut_snapshot_deltas);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas); });
 }
 bool ChainConstantsOn() {
-  static const bool on = DeltasOn() && REXCVAR_GET(tw2de_renut_snapshot_deltas_constants);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return DeltasOn() && REXCVAR_GET(tw2de_renut_snapshot_deltas_constants); });
 }
 bool CaptureBatchesOn() {
-  static const bool on = REXCVAR_GET(tw2de_renut_capture_batches);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_capture_batches); });
 }
 bool NeonCompareOn() {
-  static const bool on = REXCVAR_GET(tw2de_renut_neon_compare);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_neon_compare); });
 }
 bool DeltasNarrowOn() {
-  static const bool on = REXCVAR_GET(tw2de_renut_snapshot_deltas_narrow);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas_narrow); });
 }
 // tw2de (2026-10-20, from futari-nx): tw2de_renut_deferred_chain.
 bool DeferredChainOn() {
-  static const bool on = REXCVAR_GET(tw2de_renut_deferred_chain);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_deferred_chain); });
 }
 bool DeltasVerifyOn() {
-  static const bool on = DeltasOn() && REXCVAR_GET(tw2de_renut_snapshot_deltas_verify);
-  return on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return tw2de::OnceFlag(on, [] { return DeltasOn() && REXCVAR_GET(tw2de_renut_snapshot_deltas_verify); });
 }
 
 // The original draw calls consume the device's dirty masks as they write
@@ -742,7 +743,8 @@ void PrefetchDeltaLines(u32 device_va) {
 }
 
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
-  static const bool prefetch_deltas = REXCVAR_GET(tw2de_renut_delta_prefetch);
+  static std::atomic<int8_t> prefetch_on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  const bool prefetch_deltas = tw2de::OnceFlag(prefetch_on, [] { return REXCVAR_GET(tw2de_renut_delta_prefetch); });
   if (prefetch_deltas && DeltasOn())
     PrefetchDeltaLines(device_va);
   FlushDeferredVertices(device_va);
@@ -817,7 +819,9 @@ void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u
 
 void FlushDeferredVertices(u32 device_va) {
   FlushRecordedVertices(device_va);
-  if (HookFastPathsOn() && g_deferred_count.load(std::memory_order_acquire) == 0)
+  // tw2de (2026-12-16): relaxed (an acquire is an ldar; see tw2de_once.h): a count other than 0 takes the lock, which
+  // orders what follows; a 0 read early skips no more than an acquire read would.
+  if (HookFastPathsOn() && g_deferred_count.load(std::memory_order_relaxed) == 0)
     return;  // tw2de (2026-10-20, from sa2-nx): none waiting, no lock
   // tw2de (2026-10-20, from futari-nx, tw2de_renut_deferred_chain): a chain draw is queued under the chain's lock
   // (taken before the deferred map's, as QueueDeferredDraw takes them), so no draw of the chain is made or queued between.

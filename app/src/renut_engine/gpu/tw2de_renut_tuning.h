@@ -82,8 +82,11 @@ extern std::atomic<bool> g_latched_ready;
 extern std::atomic<int> g_ab_off;
 void LatchTuning();
 // tw2de (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
+// tw2de (2026-12-16): the flag read relaxed: an acquire is an ldar, which the A57 holds until the core's earlier stores
+// are out (tw2de_once.h), at every draw's push and the render thread's per-draw switches. The values are written once,
+// by the first caller, from init-only cvars (a second caller racing writes the same ones), long before a frame's draws.
 [[gnu::always_inline]] inline const Latched &Latch() {
-  if (!g_latched_ready.load(std::memory_order_acquire)) [[unlikely]]
+  if (!g_latched_ready.load(std::memory_order_relaxed)) [[unlikely]]
     LatchTuning();
   return g_latched;
 }
