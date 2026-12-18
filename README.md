@@ -248,13 +248,14 @@ Each keeps its own licence in its folder.
 
 ## Thanks
 
-- masterspike52 for reNut
+- [@ChanseyIsTheBest](https://github.com/ChanseyIsTheBest) for helping with first steps into porting this game
+- [@masterspike52](https://github.com/masterspike52) for reNut
 - Tom Clay and the ReXGlue contributors
-- the Xenia and Xenia Canary teams
-- hedge-dev for XenonRecomp and XenosRecomp
-- renderbag for plume
-- fincs for deko3d and uam
-- devkitPro and switchbrew for devkitA64 and libnx
-- StevenSND for the Horizon layer of the ReXGlue fork
+- the [@Xenia](https://github.com/xenia-project/xenia) and [@Xenia Canary](https://github.com/xenia-canary) teams
+- [@hedge-dev](https://github.com/hedge-dev) for XenonRecomp and XenosRecomp
+- [@renderbag](https://github.com/renderbag) for plume
+- [@fincs](https://github.com/fincs) for deko3d and uam
+- [@devkitPro](https://github.com/devkitPro) and switchbrew for devkitA64 and libnx
+- [@StevenSND](https://github.com/StevensND) for the Horizon layer of the ReXGlue fork
 - AMD for FidelityFX Super Resolution
 - Claude for porting this
