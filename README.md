@@ -17,6 +17,7 @@ A settings menu at the first start (smash A button after launching homebrew to s
 - Upscaler: bilinear (the default), Lanczos or FSR 1
 - Dynamic resolution
 - The list of achievements
+- Option to swap between 2 action buttons layouts
 
 Additional improvements:
 - A popup when an achievement is unlocked
