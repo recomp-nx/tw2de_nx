@@ -11014,7 +11014,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         m.depth_readonly = g_draw_depth_readonly;  // tw2de (2026-12-19, from mf2_nx; tw2de_depth_handover_readonly)
         m.stencil_used = targets.depth && (mesh_dc & 1);
         m.drs_note = targets.depth && targets.color_count && targets.colors[0] &&
-                     (targets.colors[0]->scale.drs || targets.colors[0]->scale.sized);
+                     (targets.colors[0]->scale.drs || targets.colors[0]->scale.Dynamic());  // tw2de: as the whole way notes it
         m.drs_geometry = !viewport.screen_space && (u32(device.dev().m_ControlPacket.DepthControl) & 6u) == 6u;
         m.pipeline = pipeline;
         if (mesh_verify) {
