@@ -8,7 +8,10 @@
 // load per call.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+
+#include "tw2de_once.h"
 
 namespace plume {
 struct Deko3DFenceCopy;
@@ -29,7 +32,11 @@ enum Stage : uint32_t {
   kStageCount
 };
 
-bool On();
+// tw2de (2026-12-19, from mf2_nx): inline (Renut's render thread asks it at every draw, many times): a byte computed once
+// (tw2de_once.h), the cvar read by OnSlow.
+bool OnSlow();
+inline std::atomic<int8_t> g_on_flag{-1};
+[[gnu::always_inline]] inline bool On() { return tw2de::OnceFlag(g_on_flag, [] { return OnSlow(); }); }
 
 // The display refreshed (its 'index'-th refresh) at 'ns' (steady_clock): the vsync thread.
 void NoteRefresh(uint64_t index, uint64_t ns);

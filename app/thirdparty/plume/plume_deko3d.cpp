@@ -1080,7 +1080,12 @@ namespace plume {
     Deko3DQueryPool::Deko3DQueryPool(Deko3DDevice *device, uint32_t count) : device(device) {
         results.resize(count);
         // A counter report is 16 bytes: the counter, then the GPU timestamp.
-        block = device->makeBlock(alignUp(std::max<uint32_t>(count, 1) * 16, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "query pool");
+        // tw2de (2026-12-16, from mf2_nx): GpuUncached. The CPU reads the reports while the GPU is still at work (the
+        // occlusion queries poll them); with GpuCached a report sat in the GPU's L2 until a flush or an eviction, so
+        // the CPU saw it late, out of order (a later report visible, an earlier one not) and, with the GPU idle, not at
+        // all (mf2_nx: waits of 12-19 s for a result). Uncached, each report goes to memory when the GPU writes it, in
+        // the order it writes them.
+        block = device->makeBlock(alignUp(std::max<uint32_t>(count, 1) * 16, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, "query pool");
         if (block)
             memset(dkMemBlockGetCpuAddr(block), 0, count * 16);
     }

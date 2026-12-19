@@ -914,6 +914,110 @@ bool PatchMainMenu(std::vector<uint8_t> &swf_in, const Assets &assets, std::stri
   return true;
 }
 
+// ---- the quick-time prompts --------------------------------------------------------------------------------------------
+// TW2 (2026-12-19; the user: the QTE "showing buttons in wrong positions, like it's xbox 360 controller", a B prompt on
+// the screen's right instead of at its bottom). globals\gui\hud.swf, the HUD's class code (a DoInitAction): the
+// quick-time action (gui.hud.QTA) shows the button asked for in one of four frames placed around the screen as the
+// face buttons sit on the Xbox 360's pad, by the index the game gives with it:
+//     s_aButtonArray = [null, fxFrameButtonN, fxFrameButtonE, fxFrameButtonS, fxFrameButtonW, fxButton, uiMashButton]
+// (Y north, B east, A south, X west; the array made from pushes in the order W, S, E, N). By letter (the SDK maps the
+// face buttons by letter) the Switch has A east, B south, X north and Y west: each index is given the frame at its
+// button's place on the Switch's pad by exchanging the constants of the pushes, W with N and S with E. The frames are
+// the same picture at four places; the button shown in one is set by its name. By position (input_xbox_layout) the
+// game's layout is the pad's already: left as it is.
+bool PatchQtaFrames(std::vector<uint8_t> &swf, std::vector<bool> &changed, std::string &note) {
+  if (swf.size() < 64 || std::memcmp(swf.data(), "GFX", 3) != 0) {
+    note = "hud.swf is not a GFX file";
+    return false;
+  }
+  const size_t gfx = Le32(swf.data() + 4);
+  if (gfx > swf.size()) {
+    note = "hud.swf: its length is wrong";
+    return false;
+  }
+  static constexpr const char *kFrames[4] = {"fxFrameButtonW", "fxFrameButtonS", "fxFrameButtonE", "fxFrameButtonN"};
+  size_t o = 8 + (5 + 4 * size_t(swf[8] >> 3) + 7) / 8 + 4;
+  size_t found_at[4] = {}, found_size = 0;
+  int found = 0;
+  while (o + 2 <= gfx) {
+    const uint32_t code_size = Le16(swf.data() + o);
+    size_t size = code_size & 63;
+    o += 2;
+    if (size == 63) {
+      if (o + 4 > gfx)
+        break;
+      size = Le32(swf.data() + o);
+      o += 4;
+    }
+    if (o + size > gfx)
+      break;
+    const size_t code = o + 2, end = o + size;
+    if ((code_size >> 6) == 59 && size > 8 && swf[code] == 0x88) {  // DoInitAction whose first action is its constants
+      const size_t pool_end = code + 3 + Le16(swf.data() + code + 1);
+      const uint32_t count = Le16(swf.data() + code + 3);
+      int index[4] = {-1, -1, -1, -1};
+      size_t p = code + 5;
+      for (uint32_t i = 0; i < count && p < pool_end && pool_end <= end; i++) {
+        const char *s = reinterpret_cast<const char *>(swf.data() + p);
+        const size_t n = strnlen(s, pool_end - p);
+        for (int k = 0; k < 4; k++)
+          if (n == std::strlen(kFrames[k]) && std::memcmp(s, kFrames[k], n) == 0)
+            index[k] = int(i);
+        p += n + 1;
+      }
+      if (index[0] >= 0 && index[1] >= 0 && index[2] >= 0 && index[3] >= 0) {
+        // The four pushes, each a push of the one constant then a get member: the form (8 or 16 bits) of each the
+        // same, so that the exchange keeps every length.
+        size_t at[4] = {};
+        int hits[4] = {};
+        const bool wide = index[0] > 255 || index[1] > 255 || index[2] > 255 || index[3] > 255;
+        for (size_t a = pool_end; a + 8 <= end; a++) {
+          for (int k = 0; k < 4; k++) {
+            const bool match = wide ? swf[a] == 0x96 && swf[a + 1] == 3 && swf[a + 2] == 0 && swf[a + 3] == 9 &&
+                                          Le16(swf.data() + a + 4) == uint32_t(index[k]) && swf[a + 6] == 0x4E
+                                    : swf[a] == 0x96 && swf[a + 1] == 2 && swf[a + 2] == 0 && swf[a + 3] == 8 &&
+                                          swf[a + 4] == uint8_t(index[k]) && swf[a + 5] == 0x4E;
+            if (match) {
+              at[k] = a;
+              hits[k]++;
+            }
+          }
+        }
+        if (hits[0] == 1 && hits[1] == 1 && hits[2] == 1 && hits[3] == 1 && at[0] < at[1] && at[1] < at[2] &&
+            at[2] < at[3] && at[3] - at[0] < 256) {
+          for (int k = 0; k < 4; k++)
+            found_at[k] = at[k];
+          found_size = wide ? 2 : 1;
+          found++;
+          // W gets N's constant and N W's; S gets E's and E S's.
+          static constexpr int kOther[4] = {3, 2, 1, 0};
+          int value[4];
+          for (int k = 0; k < 4; k++)
+            value[k] = index[kOther[k]];
+          for (int k = 0; k < 4; k++) {
+            if (wide)
+              PutLe16(swf.data() + found_at[k] + 4, uint32_t(value[k]));
+            else
+              swf[found_at[k] + 4] = uint8_t(value[k]);
+            Mark(changed, found_at[k] + 4, found_size);
+          }
+        } else if (hits[0] || hits[1] || hits[2] || hits[3]) {
+          note = "hud.swf: the quick-time frames' pushes are not the expected ones";
+          return false;
+        }
+      }
+    }
+    if ((code_size >> 6) == 0)
+      break;
+    o += size;
+  }
+  if (found != 1) {
+    note = "hud.swf: the quick-time frames were found " + std::to_string(found) + " times";
+    return false;
+  }
+  return true;
+}
+
 bool SameNoCase(const uint8_t *text, size_t size, const char *lower) {
   const size_t n = std::strlen(lower);
   if (size < n)
@@ -950,9 +1054,10 @@ bool BuildPack0Patch(const ReadFn &read, uint64_t file_size, const Assets &asset
   }
   // The interface's files with something to change: the button pictures' files, and the .swf files that hold button
   // pictures (found by reading every one of globals\gui once, on a PC), the controller picture or the options menu.
+  // TW2 (2026-12-19): and hud.swf, the quick-time prompts' places (PatchQtaFrames).
   static constexpr const char *kSwf[] = {"cnormalbutton", "gui",        "camountcontroller", "cfilter",
                                          "ui_arenaleaderboards", "ui_character", "ui_dialog", "ui_game_dice",
-                                         "ui_tutorial",   "ui_mainmenu", "ccontrols"};
+                                         "ui_tutorial",   "ui_mainmenu", "ccontrols",  "hud"};
   constexpr size_t kSwfs = sizeof(kSwf) / sizeof(kSwf[0]);
   std::vector<Entry> buttons;
   Entry swf[kSwfs];
@@ -1048,7 +1153,7 @@ bool BuildPack0Patch(const ReadFn &read, uint64_t file_size, const Assets &asset
   for (size_t k = 0; k < kSwfs; k++) {
     const Entry &e = swf[k];
     const std::string name = std::string(kSwf[k]) + ".swf";
-    const bool is_menu = name == "ui_mainmenu.swf", is_controls = name == "ccontrols.swf";
+    const bool is_menu = name == "ui_mainmenu.swf", is_controls = name == "ccontrols.swf", is_hud = name == "hud.swf";
     if (!e.size) {
       note("no " + name + " in the archive");
       continue;
@@ -1068,6 +1173,12 @@ bool BuildPack0Patch(const ReadFn &read, uint64_t file_size, const Assets &asset
     if (is_controls) {
       if (PatchControls(data, assets.pad, changed, why))
         out.pad = any = true;
+      else
+        note(why);
+    }
+    if (is_hud && !assets.xbox_layout) {  // TW2 (2026-12-19): by letter only (see PatchQtaFrames)
+      if (PatchQtaFrames(data, changed, why))
+        out.qta = any = true;
       else
         note(why);
     }

@@ -18,6 +18,8 @@
 //      at the game's start;
 //    - the options menu has no "select storage device" row (the Xbox 360's device selector): globals\gui\
 //      ui_mainmenu.swf's list leaves the row with that id out.
+//    - TW2 (2026-12-19) by letter, the quick-time prompts are shown where their buttons are on the Switch's pad (A right,
+//      B bottom, X top, Y left), not the Xbox 360's: globals\gui\hud.swf (tw2de_switch_ui_core.cpp PatchQtaFrames).
 // tools/tests/tw2_switch_ui_test.cpp and tw2_switch_ui_check.py build and check the same view on a PC.
 #include "cpu/tw2de_switch_ui.h"
 
@@ -141,11 +143,12 @@ std::shared_ptr<const rex::filesystem::FilePatch> Provide(std::string_view guest
   for (const switch_ui::Range &range : result.ranges)
     held += range.data.size();
   REXLOG_INFO("[switch ui] {}: {} button picture files and {} pictures in {} .swf files ({}), the controller picture "
-              "{}, the options menu's storage row {}, the camera speed rows {}; {} ranges, {:.0f} KB past the archive's "
-              "end ({:.0f} KB of them in memory), {:.0f} ms",
+              "{}, the options menu's storage row {}, the camera speed rows {}, the quick-time prompts {}; {} ranges, "
+              "{:.0f} KB past the archive's end ({:.0f} KB of them in memory), {:.0f} ms",
               std::string(guest_path), result.icon_files, result.swf_pictures, result.swf_files,
               assets.xbox_layout ? "by position" : "by letter", result.pad ? "replaced" : "kept",
-              result.menu ? "removed" : "kept", result.camera ? "added" : "not added", result.ranges.size(),
+              result.menu ? "removed" : "kept", result.camera ? "added" : "not added",
+              result.qta ? "at the Switch's places" : "as the game has them", result.ranges.size(),
               double(result.size - size) / 1024.0,
               double(held) / 1024.0, ms);
   auto patch = std::make_shared<rex::filesystem::FilePatch>();

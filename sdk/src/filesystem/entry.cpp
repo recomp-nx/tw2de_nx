@@ -19,6 +19,12 @@
 
 namespace rex::filesystem {
 
+// tw2de (2026-12-16, from mf2_nx): entry.h.
+std::recursive_mutex& fs_critical_region::mutex() {
+  static std::recursive_mutex m;
+  return m;
+}
+
 Entry::Entry(Device* device, Entry* parent, const std::string_view path)
     : device_(device),
       parent_(parent),

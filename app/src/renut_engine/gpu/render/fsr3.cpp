@@ -27,6 +27,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include "tw2de_once.h"  // tw2de (2026-12-19, from mf2_nx)
 
 #include <plume_render_interface.h>
 #include <rex/cvar.h>
@@ -668,8 +669,9 @@ void NativeUpsampleConstants(const float jitter[2], float off_sq[12], float box_
 }  // namespace
 
 bool Fsr3On() {
-  static const bool on = REXCVAR_GET(tw2de_fsr3) != 0;
-  return on && IsDeko3D();
+  // tw2de (2026-12-19, from mf2_nx, gameplay CPU): tw2de_once.h (no guard's load-acquire at every call)
+  static std::atomic<int8_t> on{-1};
+  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_fsr3) != 0 && IsDeko3D(); });
 }
 
 void Fsr3FrameStartLocked() {
@@ -685,7 +687,11 @@ void Fsr3FrameStartLocked() {
   if (DrsSized()) {
     // TW2 (2026-11-15, dynamic resolution's levels as target sizes): this frame's level's size (the scene's targets
     // are made at it; DrsFrameStartLocked chose it before this). The jitter is half a pixel of that size.
+    // TW2 (2026-12-03): of the scene itself where the textures are made for a mode's page's level, not for the
+    // whole scene (a scene wider than 1280: DrsLargestScale; g3.render_w is that level's size there).
     const RenderScale level = DrsSceneScale();
+    if (!DrsSceneOwnsOutput())
+      DrsSceneSize(rw, rh);
     rw = level.Size(rw);
     rh = level.Size(rh);
   } else if (DrsOn()) {

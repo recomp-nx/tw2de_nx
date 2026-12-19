@@ -45,7 +45,7 @@ class Device {
   virtual uint32_t bytes_per_sector() const = 0;
 
  protected:
-  rex::thread::global_critical_region global_critical_region_;
+  rex::filesystem::fs_critical_region global_critical_region_;  // tw2de (2026-12-16): the file system's lock
   std::string mount_path_;
 };
 
