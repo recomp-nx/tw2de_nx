@@ -41,6 +41,11 @@
 // <user data>/achievements/<title id>.toml.
 // The menu's own text follows the Language row (kStrings: English, German, French, Spanish, Italian; TW2,
 // 2026-11-14: Polish, Czech, Hungarian, Russian, Japanese).
+// tw2de (2026-12-19): an "Xbox controller layout" row (Yes / No, No by default) after Shared graphics settings: Yes
+// sets input_xbox_layout (sdk/src/input/switch/switch_input_driver.cpp: the face buttons by position, the bottom one
+// acting as the Xbox A), No leaves them by letter. Set here, before the game's files are opened, because the button
+// pictures read it once (cpu/tw2de_switch_buttons.cpp, cpu/tw2de_switch_ui.cpp) and must match the pad. Settings
+// file key: xbox_layout = yes / no.
 // tw2de (2026-10-25): the Language row also lists the language packs in sdmc:/switch/tw2de_nx/lang (each zip's
 // language.ini name, cpu/tw2de_lang_pack.h): choosing one sets tw2de_lang to it and the game's language to the
 // pack's base; the menu's text is then the pack's [port] menu_* strings (its base language's where one is missing).
@@ -92,6 +97,7 @@ REXCVAR_DECLARE(int32_t, tw2de_diag_output);            // render/graphics_optio
 REXCVAR_DECLARE(int32_t, tw2de_render_height);         // cpu/tw2de_render_resolution.cpp (2026-11-07)
 REXCVAR_DECLARE(int32_t, tw2de_drs);                    // render/dynamic_resolution.cpp (2026-11-07)
 REXCVAR_DECLARE(int32_t, tw2de_drs_min);                // render/dynamic_resolution.cpp (2026-11-08)
+REXCVAR_DECLARE(bool, input_xbox_layout);  // sdk/src/input/switch/switch_input_driver.cpp (2026-12-19)
 
 REXCVAR_DEFINE_BOOL(tw2de_diag_boot_menu_languages, false, "Game/Diagnostics",
                     "Diagnostic (TW2, 2026-11-14): the boot menu lists every language of the game, also those "
@@ -136,6 +142,8 @@ struct Settings {
   // TW2 (2026-11-14): 0 = bilinear by default: TW2's own last pass scales the scene, with no pass added
   // (Lanczos at the game's 1280x672 cost 2.6 ms of GPU a frame in handheld: 33.2 -> 35.8 ms, the Tutorial scene).
   int upscaler = 0;
+  // tw2de (2026-12-19): the Xbox controller layout row: input_xbox_layout (No by default).
+  bool xbox_layout = false;
 };
 constexpr int kShared = 2;  // the Shared graphics settings page (after kHandheld and kDocked)
 
@@ -302,6 +310,7 @@ struct Strings {
   const char *sub_footer;
   const char *dynres, *on, *note_dynres;  // tw2de (2026-11-07): the Dynamic resolution row
   const char *shared, *note_shared;       // tw2de (2026-12-02): the Shared graphics settings row and page
+  const char *xbox_layout, *yes, *no, *note_xbox_layout;  // tw2de (2026-12-19): the Xbox controller layout row
 };
 constexpr Strings kStrings[] = {
     {   // English
@@ -334,6 +343,9 @@ constexpr Strings kStrings[] = {
         "Dynamic resolution", "On",
         "Lowers the 3D resolution in gameplay (down to the % shown) to keep the frame rate. Off: never.",
         "Shared graphics settings", "Graphics used in both modes: anti-aliasing and the upscaler.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xbox controller layout", "Yes", "No",
+        "Should the X/Y/A/B buttons match an Xbox controller?",
     },
     {   // Deutsch
         "Einstellungen", "Sprache", "Bildintervall", "Auflösung", "Kantenglättung",
@@ -365,6 +377,9 @@ constexpr Strings kStrings[] = {
         "Dynamische Auflösung", "An",
         "Senkt die 3D-Auflösung im Spiel (bis zum gezeigten %), um die Bildrate zu halten. Aus: nie.",
         "Gemeinsame Grafikeinstellungen", "Grafik für beide Modi: Kantenglättung und Hochskalierung.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xbox-Controller-Belegung", "Ja", "Nein",
+        "Sollen die Tasten X/Y/A/B wie beim Xbox-Controller belegt sein?",
     },
     {   // Français
         "Paramètres", "Langue", "Intervalle d'image", "Résolution", "Anticrénelage",
@@ -399,6 +414,9 @@ constexpr Strings kStrings[] = {
         "Baisse la résolution 3D en jeu (jusqu'au % indiqué) pour tenir la fréquence d'images. Désactivée : jamais.",
         "Paramètres graphiques communs",
         "Graphismes utilisés dans les deux modes : anticrénelage et mise à l'échelle.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Disposition de manette Xbox", "Oui", "Non",
+        "Les boutons X/Y/A/B doivent-ils correspondre à la manette Xbox ?",
     },
     {   // Español
         "Ajustes", "Idioma", "Intervalo de fotogramas", "Resolución", "Suavizado de bordes",
@@ -431,6 +449,9 @@ constexpr Strings kStrings[] = {
         "Resolución dinámica", "Activada",
         "Baja la resolución 3D en el juego (hasta el % indicado) para mantener los fps. Desactivada: nunca.",
         "Ajustes gráficos comunes", "Gráficos usados en ambos modos: suavizado de bordes y escalado.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Disposición de mando de Xbox", "Sí", "No",
+        "¿Deben los botones X/Y/A/B coincidir con los del mando de Xbox?",
     },
     {   // Italiano
         "Impostazioni", "Lingua", "Intervallo fotogrammi", "Risoluzione", "Anti-aliasing",
@@ -463,6 +484,9 @@ constexpr Strings kStrings[] = {
         "Risoluzione dinamica", "Attivata",
         "Abbassa la risoluzione 3D in gioco (fino alla % indicata) per mantenere il frame rate. Disattivata: mai.",
         "Impostazioni grafiche comuni", "Grafica usata in entrambe le modalità: anti-aliasing e upscaling.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Layout del controller Xbox", "Sì", "No",
+        "I tasti X/Y/A/B devono corrispondere a quelli del controller Xbox?",
     },
     {   // Polski (TW2, 2026-11-14)
         "Ustawienia",
@@ -507,6 +531,9 @@ constexpr Strings kStrings[] = {
         "Obniża rozdzielczość 3D w grze (do pokazanego %), by utrzymać liczbę klatek. Wyłączone: nigdy.",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "Wspólne ustawienia grafiki", "Grafika używana w obu trybach: wygładzanie krawędzi i skalowanie.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Układ kontrolera Xbox", "Tak", "Nie",
+        "Czy przyciski X/Y/A/B mają działać jak na padzie Xbox?",
     },
     {   // Čeština (TW2, 2026-11-14)
         "Nastavení",
@@ -551,6 +578,9 @@ constexpr Strings kStrings[] = {
         "Snižuje 3D rozlišení při hraní (až na zobrazená %), aby se udržela snímková frekvence. Vypnuto: nikdy.",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "Společná nastavení grafiky", "Grafika použitá v obou režimech: vyhlazování hran a škálování.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Rozložení ovladače Xbox", "Ano", "Ne",
+        "Mají tlačítka X/Y/A/B odpovídat ovladači Xbox?",
     },
     {   // Magyar (TW2, 2026-11-14)
         "Beállítások",
@@ -595,6 +625,9 @@ constexpr Strings kStrings[] = {
         "Játék közben csökkenti a 3D felbontást (a megadott %-ig), hogy tartsa a képkockasebességet. Ki: soha.",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "Közös grafikai beállítások", "Mindkét módban használt grafika: élsimítás és felskálázás.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xbox-kontroller kiosztás", "Igen", "Nem",
+        "Az X/Y/A/B gombok az Xbox-kontrollernek megfelelően működjenek?",
     },
     {   // Русский (TW2, 2026-11-14)
         "Настройки",
@@ -639,6 +672,9 @@ constexpr Strings kStrings[] = {
         "Снижает 3D-разрешение в игре (до указанного %), чтобы удержать частоту кадров. Выкл.: никогда.",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "Общие настройки графики", "Графика для обоих режимов: сглаживание и масштабирование.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Раскладка контроллера Xbox", "Да", "Нет",
+        "Должны ли кнопки X/Y/A/B соответствовать геймпаду Xbox?",
     },
     {   // 日本語 (TW2, 2026-11-14)
         "設定",
@@ -683,6 +719,9 @@ constexpr Strings kStrings[] = {
         "フレームレートを保つため、ゲームプレイ中に3D解像度を下げます(表示の%まで)。オフ:下げません。",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "共通グラフィック設定", "両方のモードで使うグラフィック:アンチエイリアスとアップスケーラー。",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xboxコントローラーのボタン配置", "はい", "いいえ",
+        "X/Y/A/BボタンをXboxコントローラーに合わせますか?",
     },
     {   // 繁體中文 (TW2, 2026-11-14; Traditional since 2026-11-15)
         "設定",
@@ -727,6 +766,9 @@ constexpr Strings kStrings[] = {
         "在遊戲過程中降低 3D 解析度(最低到所示百分比)以保持幀率。關:從不降低。",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "共用畫面設定", "兩種模式共用的畫面設定:抗鋸齒與放大演算法。",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xbox 控制器配置", "是", "否",
+        "X/Y/A/B 按鈕是否要與 Xbox 控制器一致?",
     },
     {   // Türkçe (TW2, 2026-11-15; tools/ui_texts_tr.py)
         "Ayarlar",
@@ -771,6 +813,9 @@ constexpr Strings kStrings[] = {
         "Kare hızını korumak için oyun sırasında 3D çözünürlüğü düşürür (gösterilen yüzdeye kadar). Kapalı: hiçbir zaman.",
         // tw2de (2026-12-02): the Shared graphics settings row and page
         "Ortak grafik ayarları", "Her iki modda kullanılan grafik ayarları: kenar yumuşatma ve yukarı ölçekleme.",
+        // tw2de (2026-12-19): the Xbox controller layout row
+        "Xbox kumanda düzeni", "Evet", "Hayır",
+        "X/Y/A/B düğmeleri Xbox kumandasıyla eşleşsin mi?",
     },
 };
 
@@ -996,6 +1041,8 @@ void BuildChoices() {
         {"menu_sub_footer", &Strings::sub_footer},
         {"menu_dynres", &Strings::dynres}, {"menu_on", &Strings::on}, {"menu_note_dynres", &Strings::note_dynres},
         {"menu_shared", &Strings::shared}, {"menu_note_shared", &Strings::note_shared},  // tw2de (2026-12-02)
+        {"menu_xbox_layout", &Strings::xbox_layout}, {"menu_yes", &Strings::yes},  // tw2de (2026-12-19)
+        {"menu_no", &Strings::no}, {"menu_note_xbox_layout", &Strings::note_xbox_layout},
     };
     for (const Field &f : kFields) {
       auto it = p.port.find(f.key);
@@ -1081,6 +1128,10 @@ bool Load(Settings &s) {
       (key.back() == 'x' ? s.camera_x : s.camera_y) = std::clamp(std::atoi(value.c_str()), 0, 100);
       continue;
     }
+    if (key == "xbox_layout") {  // tw2de (2026-12-19)
+      s.xbox_layout = value == "yes" || value == "true" || value == "on" || value == "1";
+      continue;
+    }
     // tw2de (2026-11-07): "handheld_aa", "docked_aa", ...; a key without the prefix (the files before the two
     // pages) sets both modes.
     int first = kHandheld, last = kDocked;
@@ -1158,8 +1209,9 @@ void Save(const Settings &s) {
                "# menu again; delete this file to see it at the next start.\n"
                "language = %s\n"
                "camera_speed_x = %d\n"
-               "camera_speed_y = %d\n",
-               g_choices[s.language].key.c_str(), s.camera_x, s.camera_y);
+               "camera_speed_y = %d\n"
+               "xbox_layout = %s\n",  // tw2de (2026-12-19)
+               g_choices[s.language].key.c_str(), s.camera_x, s.camera_y, s.xbox_layout ? "yes" : "no");
   // tw2de (2026-12-02): the Shared page's (no prefix).
   std::fprintf(f, "%s = %s\n%s = %s\n", kAaKey,
                kGameVideoFixed ? (s.aa == kAaFsr3 ? "fsr3" : s.aa == 0 ? "off" : "fxaa") : kAaKeys[s.aa], kUpscalerKey,
@@ -1221,6 +1273,9 @@ void Apply(const Settings &settings) {
   REXCVAR_SET(tw2de_frame_interval, int32_t(s.interval));
   REXCVAR_SET(tw2de_camera_percent_x, int32_t(settings.camera_x));  // TW2 (2026-11-16)
   REXCVAR_SET(tw2de_camera_percent_y, int32_t(settings.camera_y));
+  // tw2de (2026-12-19): the face buttons by position or by letter; before the button pictures are made (they read it
+  // once: cpu/tw2de_switch_buttons.cpp, cpu/tw2de_switch_ui.cpp), so the two agree.
+  REXCVAR_SET(input_xbox_layout, settings.xbox_layout);
   REXCVAR_SET(tw2de_render_720p, false);
   // tw2de (2026-12-03, as FNXF XIII-2; the user: "change steps in TW2DE to match how it works in XIII-2"): the
   // game's scene is made once, so it is the larger of the two pages' resolutions (the rows are in the order of their
@@ -1271,6 +1326,8 @@ void Apply(const Settings &settings) {
     return out;
   };
   tw2de::console_mode::SetPages(page(settings.mode[kHandheld]), page(settings.mode[kDocked]), docked);
+  REXLOG_INFO("[menu] Xbox controller layout: {}", settings.xbox_layout ? "yes (the face buttons by position)"
+                                                                        : "no (the face buttons by letter)");
   REXLOG_INFO("[menu] settings ({} mode now): language {} (Xbox language {}), the scene {} (the larger of the two "
               "pages' resolutions), anti-aliasing {}, upscaler {} (tw2de_renut_upscale_filter {})",
               docked ? "docked" : "handheld", language.key, language.xbox, kResolutions[scene_row],
@@ -1452,7 +1509,10 @@ std::string IntervalText(const Strings &t, int n) {
   return text;
 }
 
-enum Row { kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowAchievements, kRowReset, kRowStart, kRowCount };
+// tw2de (2026-12-19): kRowXbox, the Xbox controller layout (Left / Right: Yes / No).
+enum Row {
+  kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowXbox, kRowAchievements, kRowReset, kRowStart, kRowCount
+};
 // tw2de (2026-11-07): the rows of a mode's settings page.
 // tw2de (2026-12-02): a mode's page has Frame interval, Resolution and Dynamic resolution; the Shared page
 // (kShared) Anti-aliasing and Upscaler.
@@ -1648,6 +1708,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
           s.language = (s.language + n + step) % n;
           break;
         }
+        case kRowXbox: s.xbox_layout = !s.xbox_layout; break;  // tw2de (2026-12-19)
         default: break;
         }
         dirty = true;
@@ -1776,6 +1837,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
         m.rows.push_back({t.handheld, "", true});  // tw2de (2026-11-07)
         m.rows.push_back({t.docked, "", true});
         m.rows.push_back({t.shared, "", true});  // tw2de (2026-12-02)
+        m.rows.push_back({t.xbox_layout, s.xbox_layout ? t.yes : t.no, true});  // tw2de (2026-12-19)
         m.rows.push_back({g_choices[s.language].ach.row, "", true});  // tw2de (2026-10-28)
         m.rows.push_back({t.reset, "", true});
         m.rows.push_back({t.start, "", true});
@@ -1789,6 +1851,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
           m.note = std::string(t.note_docked) + (docked_now == kDocked ? t.current : "");
           break;
         case kRowShared: m.note = t.note_shared; break;  // tw2de (2026-12-02)
+        case kRowXbox: m.note = t.note_xbox_layout; break;  // tw2de (2026-12-19)
         case kRowAchievements: m.note = g_choices[s.language].ach.note_row; break;
         case kRowReset: m.note = t.note_reset; break;
         default: m.note = t.note_start; break;
