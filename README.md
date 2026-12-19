@@ -28,7 +28,6 @@ Additional improvements:
 ## Known bugs:
 - Game may randomly not boot
 - Some graphics effects are still missing
-- With CPU overclocked, first video's audio crackles
 - Randomly, game can get one frame worth of input lag more than usual
 
 ## Performance
