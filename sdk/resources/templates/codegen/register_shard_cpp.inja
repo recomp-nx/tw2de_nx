@@ -7,6 +7,33 @@
 
 {% for fn in functions %}DECLARE_REX_FUNC({{ fn.name }});
 {% endfor %}
+#if defined(__ELF__)
+// tw2de (2026-12-19, from mf2_nx): the shard's functions as a table, registered in a loop (register_cpp.inja has the why).
+namespace {
+struct ReXRegisterEntry {
+  uint32_t address;
+  int32_t offset;  // the function is at (const char*)&offset + offset
+};
+}  // namespace
+extern "C" const ReXRegisterEntry {{ register_symbol }}_entries_begin[];
+extern "C" const ReXRegisterEntry {{ register_symbol }}_entries_end[];
+asm(".pushsection .rodata.{{ register_symbol }}_entries,\"a\"\n"
+    ".balign 4\n"
+    ".globl {{ register_symbol }}_entries_begin\n"
+    ".hidden {{ register_symbol }}_entries_begin\n"
+    "{{ register_symbol }}_entries_begin:\n"
+{% for fn in functions %}    ".long {{ fn.address }}\n.long {{ fn.name }} - .\n"
+{% endfor %}    ".globl {{ register_symbol }}_entries_end\n"
+    ".hidden {{ register_symbol }}_entries_end\n"
+    "{{ register_symbol }}_entries_end:\n"
+    ".popsection\n");
+#endif  // __ELF__
 void {{ register_symbol }}(rex::runtime::IModuleRegistrar* registrar) {
+#if defined(__ELF__)
+  for (const ReXRegisterEntry* e = {{ register_symbol }}_entries_begin; e != {{ register_symbol }}_entries_end; ++e)
+    registrar->SetFunction(e->address, reinterpret_cast<::PPCFunc*>(
+                                           const_cast<char*>(reinterpret_cast<const char*>(&e->offset) + e->offset)));
+#else
 {% for fn in functions %}  registrar->SetFunction({{ fn.address }}, {{ fn.name }});
-{% endfor %}}
+{% endfor %}#endif
+}

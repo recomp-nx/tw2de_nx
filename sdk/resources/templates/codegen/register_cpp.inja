@@ -9,6 +9,36 @@
 {% endfor %}
 {% endif %}
 
+{% if not has_register_shards %}
+#if defined(__ELF__)
+// tw2de (2026-12-19, from mf2_nx): the functions as a table, registered in a loop (one SetFunction call written out per function
+// was ~36 bytes of code each: 2.5 MB for mf2_nx's game module). An entry is the guest address and the function's
+// offset from the entry's own offset word (R_AARCH64_PREL32 / R_X86_64_PC32: the linker resolves it, no relocation
+// at load as a pointer would need): 8 bytes. The symbols are the ones the calls named (a hook's, where the app has
+// one); a module's begin and end labels are made local with its other symbols (rexglue_static_module.cmake).
+namespace {
+struct ReXRegisterEntry {
+  uint32_t address;
+  int32_t offset;  // the function is at (const char*)&offset + offset
+};
+inline ::PPCFunc* ReXRegisterFunction(const ReXRegisterEntry* e) {
+  return reinterpret_cast<::PPCFunc*>(const_cast<char*>(reinterpret_cast<const char*>(&e->offset) + e->offset));
+}
+}  // namespace
+extern "C" const ReXRegisterEntry rex_register_entries_begin[];
+extern "C" const ReXRegisterEntry rex_register_entries_end[];
+asm(".pushsection .rodata.rex_register_entries,\"a\"\n"
+    ".balign 4\n"
+    ".globl rex_register_entries_begin\n"
+    ".hidden rex_register_entries_begin\n"
+    "rex_register_entries_begin:\n"
+{% for fn in functions %}{% if not fn.below_code_base or fn.is_import %}    ".long {{ fn.address }}\n.long {{ fn.name }} - .\n"
+{% endif %}{% endfor %}    ".globl rex_register_entries_end\n"
+    ".hidden rex_register_entries_end\n"
+    "rex_register_entries_end:\n"
+    ".popsection\n");
+#endif  // __ELF__ (other targets: one call a function, below)
+{% endif %}
 {% if is_dll %}
 #ifdef _WIN32
 #define REX_MODULE_EXPORT __declspec(dllexport)
@@ -22,8 +52,12 @@ void ReXModule_Register(rex::runtime::IModuleRegistrar* registrar) {
 void {{ project }}_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar) {
 {% endif %}
 {% if has_register_shards %}{% for shard in register_shards %}  {{ shard.symbol }}(registrar);
-{% endfor %}{% else %}{% for fn in functions %}{% if not fn.below_code_base or fn.is_import %}  registrar->SetFunction({{ fn.address }}, {{ fn.name }});
-{% endif %}{% endfor %}
+{% endfor %}{% else %}#if defined(__ELF__)
+  for (const ReXRegisterEntry* e = rex_register_entries_begin; e != rex_register_entries_end; ++e)
+    registrar->SetFunction(e->address, ReXRegisterFunction(e));
+#else
+{% for fn in functions %}{% if not fn.below_code_base or fn.is_import %}  registrar->SetFunction({{ fn.address }}, {{ fn.name }});
+{% endif %}{% endfor %}#endif
 {% endif %}
 }
 

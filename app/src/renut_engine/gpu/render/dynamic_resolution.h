@@ -24,7 +24,16 @@ namespace renut::gpu {
 constexpr uint32_t kDrsCodeShift = 20;
 constexpr uint32_t kDrsCodeMax = 63;
 
-// Dynamic resolution is on (tw2de_drs or tw2de_diag_drs_fixed; deko3d; read once).
+// Dynamic resolution is on (tw2de_drs or tw2de_diag_drs_fixed; deko3d).
+// tw2de (2026-12-02, from FNXF XIII-2): in the console's mode now (console_mode.h: the boot menu's Handheld and Docked
+// pages; each mode has its part of the levels, from level 0 down to the lowest its page allows, or none). It changes
+// only at a frame's start (DrsFrameStartLocked, which reads the mode), and the scene's targets are then looked up again.
+// tw2de (2026-12-03, the user: "change steps in TW2DE to match how it works in XIII-2"): the levels are steps of 32
+// pixels of the scene's real width (18 lines at 16:9: M = width / 16, level n = (M - 2 n) / M; they were 1/40 of
+// any scene), and a mode's part of them begins at the level of its page's Resolution: the scene is made at the
+// larger of the two pages' (boot_menu_switch.cpp Apply) and the other page draws its level of it (1280x720 of
+// 1920x1080: level 20; the game's own 1280x672 next to a 16:9 scene: the nearest in pixels, 1248x702). So this is
+// also true in a mode whose page has no dynamic resolution but a smaller resolution than the scene's.
 bool DrsOn();
 // The frame's factor: chosen at the frame's start (before FSR 3.1's jitter and the frame's first draw).
 void DrsFrameStartLocked();
@@ -49,5 +58,20 @@ float DrsFillOfCode(uint32_t code);
 bool DrsSized();
 struct RenderScale;
 RenderScale DrsSceneScale();
+// tw2de (2026-12-03): the scale of the level the console's mode's page has as its resolution (the first level of its
+// part: code kDrsFirst, the scene itself, where the page's resolution is the scene's). With DrsSized only.
+RenderScale DrsPageScale();
+// tw2de (2026-12-03): the scene is no wider than 1280, so the 1280x720 targets are also its own (the G-buffer's
+// first target, the finished picture's) and take the frame's level. At a wider scene (1600x900, 1920x1080) they are
+// only the output's, the GUI's and the menus': never a level's (graphics_options.cpp SurfaceRenderScale).
+bool DrsSceneOwnsOutput();
+// tw2de (2026-12-03): the scale of the largest level a frame is drawn at in the console's mode: the scene itself
+// (code kDrsFirst) where frames that are not 3D gameplay are at level 0 (DrsSceneOwnsOutput), else the page's level
+// (every frame of the mode is within its part of the levels then). FSR 3.1's textures are made for it
+// (draw.cpp MotionSceneInputsLocked): at the page's level its largest render size is the page's, as at a scene of
+// that size, and not the 1920x1080 of a scene a 1280x720 output never sees whole.
+RenderScale DrsLargestScale();
+// tw2de (2026-12-03): the scene the game made (its viewport: cpu/tw2de_scene_size.cpp), in guest pixels.
+void DrsSceneSize(uint32_t &width, uint32_t &height);
 
 }  // namespace renut::gpu

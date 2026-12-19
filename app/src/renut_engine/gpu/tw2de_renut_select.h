@@ -56,10 +56,10 @@ struct HookStat {
 struct HookTimer {
   HookStat *stat = nullptr;
   uint64_t start = 0;
-  explicit HookTimer(HookStat &s) {
-    if (!HookTimeOn())
+  explicit HookTimer(HookStat *s) {  // tw2de (2026-12-16): null with tw2de_diag_hook_time off
+    if (!s)
       return;
-    stat = &s;
+    stat = s;
     ++detail::t_hook_depth;
     start = HookTicks();
   }
@@ -79,9 +79,16 @@ void HookTimeReport(uint64_t frames);
 
 }  // namespace tw2de::renut_gpu
 
+// tw2de (2026-12-16): the hook's HookStat (a function-local static, registered by its constructor) only touched with
+// tw2de_diag_hook_time on: its guard was a load-acquire (ldar) at every hook call, which the A57 holds until the core's
+// earlier stores are out (tw2de_once.h). Off: one byte load and a branch, as said above.
 #define TW2DE_RENUT_HOOK_TIMER(name)                                                   \
-  static ::tw2de::renut_gpu::HookStat tw2de_hook_stat_(name);                        \
-  const ::tw2de::renut_gpu::HookTimer tw2de_hook_timer_(tw2de_hook_stat_)
+  const ::tw2de::renut_gpu::HookTimer tw2de_hook_timer_(                               \
+      ::tw2de::renut_gpu::HookTimeOn() ? &[]() -> ::tw2de::renut_gpu::HookStat & {     \
+        static ::tw2de::renut_gpu::HookStat tw2de_hook_stat_(name);                    \
+        return tw2de_hook_stat_;                                                       \
+      }()                                                                              \
+                                     : nullptr)
 
 // Renut's hook at an address tw2de does not hook.
 #define TW2DE_RENUT_HOOK(subroutine, function)                                         \

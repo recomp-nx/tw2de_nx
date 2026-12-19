@@ -505,9 +505,8 @@ void ReleaseWaiter() {
 
 }  // namespace
 
-bool On() {
-  static const bool on = REXCVAR_GET(tw2de_diag_vsync_timing);
-  return on;
+bool OnSlow() {
+  return REXCVAR_GET(tw2de_diag_vsync_timing);
 }
 
 void NoteRefresh(uint64_t index, uint64_t ns) {

@@ -46,6 +46,7 @@ struct Result {
   bool pad = false;           // the controller picture
   bool menu = false;          // the options menu without its storage device item
   bool camera = false;        // the control options with the two camera speed rows
+  bool qta = false;           // TW2 (2026-12-19): the quick-time prompts at the Switch's buttons' places (by letter)
   std::string notes;          // what was left as it is, and why
 };
 

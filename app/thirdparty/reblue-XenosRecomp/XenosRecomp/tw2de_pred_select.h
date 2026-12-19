@@ -16,6 +16,12 @@
 // targets are temporaries (rN, ps, p0), and anything that fetches, loads, kills, writes an output or the address
 // register, takes a derivative or indexes keeps its branch (the block stays as written; blocks inside it are still
 // converted). At most kMaxStatements statements per converted block, as tw2de's pixel shader rule.
+//
+// tw2de (2026-12-16, from mf2_nx): inside a block that keeps its branch, `if (p0)` (`if (!p0)`), the predicate is known
+// until a statement sets p0: a block on the same predicate in it always runs (its statements as written, in a plain
+// block: no select, no branch) and one on the other never runs (left out). Exact, as the branch would have taken it
+// there. In mf2_nx's SSAO (one branch around its taps, 94 selects of p0 inside it and its eight taps each in its own
+// `if (p0)`, so they could not be issued together) it was 1.53 -> 0.98 ms.
 #pragma once
 
 #include <atomic>
@@ -203,11 +209,24 @@ inline std::string IndentOf(const std::string &line) {
                                                                               : line.find_first_not_of('\t'));
 }
 
+// Whether a statement of the node (or of a block in it) sets p0.
+inline bool SetsP0(const Node &n) {
+    if (n.kind == Node::Raw) {
+        const std::string_view t = Trim(n.line);
+        return t.substr(0, 4) == "p0 =" || t.substr(0, 3) == "p0=";
+    }
+    for (const Node &c : n.children)
+        if (SetsP0(c))
+            return true;
+    return false;
+}
+
 struct Emitter {
     std::string out;
     bool glsl = false;
     size_t next = 0;
     size_t blocks = 0;
+    size_t known = 0;  // tw2de (2026-12-16): blocks whose predicate was known (written plain or left out)
 
     // A convertible block, with the predicate of the converted block around it ('outer'; empty at a real branch).
     void Converted(const Node &b, const std::string &outer) {
@@ -241,8 +260,11 @@ struct Emitter {
         ++blocks;
     }
 
-    void Emit(const std::vector<Node> &nodes) {
+    // 'pred': the predicate known to hold here (1: p0, -1: !p0, 0: neither), inside a block that keeps its branch.
+    void Emit(const std::vector<Node> &nodes, int pred = 0) {
         for (const Node &n : nodes) {
+            if (pred != 0 && SetsP0(n))
+                pred = 0;  // from this node on (and in it) p0 may be anything
             switch (n.kind) {
             case Node::Raw:
                 out += n.line;
@@ -250,18 +272,29 @@ struct Emitter {
                 break;
             case Node::Group:
                 out += n.openLine + "\n";
-                Emit(n.children);
+                Emit(n.children, pred);
                 out += n.closeLine + "\n";
                 break;
-            case Node::PredBlock:
+            case Node::PredBlock: {
+                const int own = n.negated ? -1 : 1;
+                if (pred != 0 && !n.keep) {
+                    ++known;
+                    if (own == pred) {  // always runs: its statements as written
+                        out += n.openLine + "\n";
+                        Emit(n.children, pred);
+                        out += n.closeLine + "\n";
+                    }
+                    break;  // (else never runs: left out)
+                }
                 if (ConvertibleStatements(n) != SIZE_MAX) {
                     Converted(n, std::string());
                 } else {
                     out += n.line + "\n" + n.openLine + "\n";
-                    Emit(n.children);
+                    Emit(n.children, own);
                     out += n.closeLine + "\n";
                 }
                 break;
+            }
             }
         }
     }

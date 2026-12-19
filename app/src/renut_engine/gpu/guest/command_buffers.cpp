@@ -675,7 +675,9 @@ void RecordRun(u32 device_va, u32 command_buffer_va) {
 void FlushRecordedVertices(u32 device_va) {
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_callbacks_fast): every hook calls this first; nothing pending (always so without
   // command buffers, SA2's case) needs no lock. g_pending_count is kept under g_record_mutex (SyncPendingCount).
-  if (HookFastPathsOn() && g_pending_count.load(std::memory_order_acquire) == 0)
+  // tw2de (2026-12-16): relaxed (an acquire is an ldar; see tw2de_once.h): a count other than 0 takes the lock, which
+  // orders what follows; a 0 read early skips no more than an acquire read would.
+  if (HookFastPathsOn() && g_pending_count.load(std::memory_order_relaxed) == 0)
     return;
   std::lock_guard lock(g_record_mutex);
   FlushDevicePending(device_va);

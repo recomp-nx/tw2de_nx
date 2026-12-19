@@ -21,6 +21,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
+#include "tw2de_once.h"  // tw2de (2026-12-16)
 #if defined(__SWITCH__)
 #include "profiler/switch_cpu_profiler.h"  // tw2de (2026-10-24): MarkSlowFrameCompanion
 #endif
@@ -122,13 +123,19 @@ std::condition_variable g_done_cv;  // work done: frames, fences, drains; or sto
 // state it waits for changes under g_mutex too, so no signal it needs is skipped.
 int g_done_waiters = 0;
 bool DoneNotifyAll() {
-  static const bool on = REXCVAR_GET(tw2de_renut_done_notify_waiters);
-  return !on;
+  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
+  return !tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_done_notify_waiters); });
 }
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_wake_batch): the draws queued before a sleeping render thread is woken (1: each).
 size_t WakeBatch() {
-  static const size_t n = size_t(std::max(1, int(REXCVAR_GET(tw2de_renut_wake_batch))));
-  return n;
+  // tw2de (2026-12-16): 0 until the first call (no guard's load-acquire at each push: tw2de_once.h)
+  static std::atomic<int32_t> n{0};
+  int32_t v = n.load(std::memory_order_relaxed);
+  if (v == 0) [[unlikely]] {
+    v = std::max(1, int(REXCVAR_GET(tw2de_renut_wake_batch)));
+    n.store(v, std::memory_order_relaxed);
+  }
+  return size_t(v);
 }
 std::vector<Item> g_queue;
 
