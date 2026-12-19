@@ -2,6 +2,7 @@
  * @file    gpu/render/dynamic_resolution.cpp
  * @brief   tw2de (2026-11-07): dynamic resolution of the scene (dynamic_resolution.h).
  */
+#include "tw2de_once.h"  // tw2de (2026-12-19, from mf2_nx)
 #include "renut_engine/gpu/render/dynamic_resolution.h"
 
 #include <algorithm>
@@ -289,7 +290,12 @@ void Init() {
 // tw2de (2026-12-02): in the console's mode now (its page: dynamic resolution on it or not); it changes only at a
 // frame's start (DrsFrameStartLocked), and the scene's targets are then looked up again.
 bool DrsOn() {
-  Init();
+  // tw2de (2026-12-19, from mf2_nx): Init's function-local guard is a load-acquire at every call (tw2de_once.h); asked at every draw.
+  static std::atomic<int8_t> inited{-1};
+  tw2de::OnceFlag(inited, [] {
+    Init();
+    return true;
+  });
   return g.on.load(std::memory_order_relaxed);
 }
 

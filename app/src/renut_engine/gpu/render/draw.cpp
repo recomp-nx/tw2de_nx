@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <atomic>
+#include <climits>  // tw2de (2026-12-19, from mf2_nx): INT32_MIN
 #include <bit>
 #include <cmath>
 #include <condition_variable>
@@ -361,6 +362,25 @@ REXCVAR_DEFINE_BOOL(tw2de_renut_chain_reuse_verify, false, "Game/Enhancements",
                     "Tests (tw2de_renut_chain_reuse): the key is made anyway and compared with the one taken; a "
                     "difference is logged and the made one used")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_mesh_repeat_fast, true, "Game/Renut",
+                    "tw2de (2026-12-17): a draw that repeats the draw before it with another mesh (only the vertex "
+                    "fetch constants, the index buffer, the stream sources, the range and float constants changed; "
+                    "the same shaders, declaration, textures, targets and render state, nothing else run in "
+                    "between, and every memo of tw2de_renut_chain_reuse would answer as for that draw) does only "
+                    "the mesh's part of the draw: its indices, its streams, its float constants, the first vertex "
+                    "and the draw call. Needs tw2de_renut_chain_reuse. false: such draws go the whole way")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_mesh_repeat_verify, false, "Game/Renut",
+                    "Tests (tw2de_mesh_repeat_fast): the draws it would take go the whole way instead, and what the "
+                    "whole way made (shaders, declaration, pipeline and its key, shared constants, viewport, "
+                    "targets, texture words) is compared with what the mesh repeat would have drawn with; a "
+                    "difference is logged ([mesh repeat] verify lines)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_diag_chain_classes, false, "Game/Enhancements",
+                    "Diagnostic (2026-12-17): what each draw changed against the draw before it, as a set of kinds "
+                    "(the chain hint's chunks, the device's geometry and target words, the call); the sets counted, "
+                    "the commonest logged as a [chain classes] line every 524,288 draws")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_renut_inline_line_compare, false, "Game/Enhancements",
                     "OFF by default since package 36r: the console's 36q profile had PushSharedConstants 2.7 -> 4.9 % of "
                     "the render thread (memcmp stops at the first differing word; the whole-line compare does not). Renut's renderer on deko3d: the pushed shared constants' 64-byte lines are compared with what the "
@@ -710,6 +730,33 @@ struct VertexBufferDeclaration {
   u32 strides[d3d::kMaxStreams] = {};
 };
 std::unordered_map<uint64_t, VertexBufferDeclaration> g_vb_declarations;
+// tw2de (2026-12-19, from mf2_nx's gameplay CPU work of 2026-12-17): a direct-mapped memo of g_vb_declarations (looked up
+// at nearly every draw; ~2,200 a frame at mf2_nx's busiest place): the nodes stay where they are until erased, so the
+// memo is cleared with the table (VbDeclMemoClear).
+struct VbDeclMemoSlot {
+  uint64_t key = 0;
+  VertexBufferDeclaration *vb = nullptr;
+};
+VbDeclMemoSlot g_vb_decl_memo[512];
+void VbDeclMemoClear() {
+  std::fill(std::begin(g_vb_decl_memo), std::end(g_vb_decl_memo), VbDeclMemoSlot{});
+}
+VertexBufferDeclaration *VbDeclFind(uint64_t key, bool make) {
+  VbDeclMemoSlot &slot = g_vb_decl_memo[(key * 0x9E3779B97F4A7C15ull) >> 55];
+  if (slot.vb && slot.key == key)
+    return slot.vb;
+  VertexBufferDeclaration *vb = nullptr;
+  if (make) {
+    vb = &g_vb_declarations[key];
+  } else {
+    const auto it = g_vb_declarations.find(key);
+    if (it == g_vb_declarations.end())
+      return nullptr;
+    vb = &it->second;
+  }
+  slot = {key, vb};
+  return vb;
+}
 uint64_t VertexBufferKey(const GuestDevice &device) {
   const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(0);
   const u32 base = device.VertexFetchWord(fetch_index, 0) & ~3u;
@@ -1678,7 +1725,8 @@ const Targets *g_handover_targets = nullptr;
 // TW2 (2026-11-14, tw2de_depth_handover_readonly): the draw being made cannot change its depth target's depth.
 bool g_draw_depth_readonly = false;
 bool DepthReadonlyOn() {
-  static const bool on = REXCVAR_GET(tw2de_depth_handover_readonly);
+  static std::atomic<int8_t> on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool on = tw2de::OnceFlag(on_flag, [&] { return REXCVAR_GET(tw2de_depth_handover_readonly); });
   return on;
 }
 inline uint64_t DepthStamp(const HostSurface *s) { return s->writes - s->stencil_only_writes; }
@@ -2944,6 +2992,28 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
       pushed_bytes += end - at;
       at = end;
     }
+  }
+  tw2de::renut_gpu::CountPushedConstants(pushed_bytes, 1);
+}
+// tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast): the shared constants the GPU holds with another first vertex. The line
+// with that word alone is compared and pushed: what PushSharedConstants does for a copy of the draw before's shared
+// constants with the word set and every other line marked equal (the held copy is that draw's).
+void PushSharedFirstVertex(plume::RenderCommandList *cmd, u32 first_vertex) {
+  constexpr u32 kLine = 64;
+  constexpr u32 kSize = u32(sizeof(SharedConstants));
+  constexpr u32 kAt =
+      u32((offsetof(SharedConstants, tessellation) + 3 * sizeof(SharedConstants::tessellation[0])) / kLine) * kLine;
+  ++g_shared_pushes;
+  SharedConstants &held = g_bound.pushed_shared;
+  auto word = held.tessellation[3];
+  word = first_vertex;  // as DrawStateLocked's sc.tessellation[3] = geometry.first_vertex
+  uint64_t pushed_bytes = 0;
+  if (std::memcmp(&word, &held.tessellation[3], sizeof(word)) != 0) {
+    held.tessellation[3] = word;
+    const u32 n = std::min(kLine, kSize - kAt);
+    plume::Deko3DPushUniform(cmd, g_pushed_buffers.address + kPushedSharedOffset, kSize, kAt,
+                             reinterpret_cast<const u8 *>(&held) + kAt, n);
+    pushed_bytes = n;
   }
   tw2de::renut_gpu::CountPushedConstants(pushed_bytes, 1);
 }
@@ -8303,8 +8373,15 @@ MotionState g_motion;
 
 int32_t MotionMode() {
   // FSR 3 (render/fsr3.cpp) needs them: on with it.
-  static const int32_t mode = std::max(REXCVAR_GET(tw2de_motion_vectors), Fsr3On() ? 1 : 0);
-  return IsDeko3D() ? mode : 0;
+  // tw2de (2026-12-19, from mf2_nx, gameplay CPU): kept in an atomic read without a barrier (the guarded static's load-acquire ran
+  // at every call: several a draw on Renut's render thread); INT32_MIN until the first call (the cvars are init-only).
+  static std::atomic<int32_t> cached{INT32_MIN};
+  int32_t mode = cached.load(std::memory_order_relaxed);
+  if (mode == INT32_MIN) [[unlikely]] {
+    mode = IsDeko3D() ? std::max(REXCVAR_GET(tw2de_motion_vectors), Fsr3On() ? 1 : 0) : 0;
+    cached.store(mode, std::memory_order_relaxed);
+  }
+  return mode;
 }
 
 void MotionFrameStartLocked() {
@@ -8767,6 +8844,512 @@ struct RepeatDraw {
 };
 RepeatDraw g_repeat;
 
+// tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): DrawStateLocked's memos of the previous chain draw's texture
+// words, pipeline key and pipeline. tw2de (2026-12-19, from mf2_nx): at file scope, the same structs (they were statics of
+// DrawStateLocked): the mesh repeat below checks what they check.
+struct TexturesReuse {
+  uint64_t seq = 0, frame = 0, epoch = 0, depth_epoch = 0;
+  uint64_t filters_key = 0;  // tw2de (2026-10-31): the shaders' fetch filters it was filled with
+  u32 mask = 0;
+  const HostSurface *depth = nullptr;
+  bool depth_readonly = false;  // TW2 (2026-11-14, tw2de_depth_handover_readonly)
+  u32 header[32][6] = {};
+  BindEffects fx[32];
+  u32 indices[3][32] = {};
+  u32 samplers[32] = {};
+};
+TexturesReuse g_textures_reuse;
+struct KeyReuse {
+  uint64_t seq = 0;
+  const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
+  uint64_t layout_hash = 0, surface_epoch = 0;
+  u32 primitive = 0, alpha_test_func = 0, color_count = 0;
+  bool per_instance = false;
+  int ab_off = 0;
+  HostSurface *colors[d3d::kMaxRenderTargets] = {};
+  HostSurface *depth = nullptr;
+  PipelineKey key{};
+};
+KeyReuse g_key_reuse;
+struct PipelineReuse {
+  uint64_t seq = 0, lookups = 0, epoch = 0;
+  plume::RenderPipeline *pipeline = nullptr;
+  // TW2 (2026-11-16): the key's reserved bits the pipeline was looked up with. Constant 914's bits come from the
+  // draw's textures and its motion word, which are not among the things 'reused' compares: another value, another
+  // pipeline (a draw after one without the bits took that one's pipeline, and its extras were not applied).
+  u32 reserved = 0;
+};
+PipelineReuse g_pipeline_reuse;
+
+// tw2de (2026-11-08, real-time shadows): this vertex buffer's declaration and strides (g_vb_declarations). tw2de
+// (2026-12-17): DrawStateLocked's block as a function, the same lines (the mesh repeat's draws record theirs too).
+void NoteVbDeclarationLocked(const GuestDevice &device, const VertexDeclarationRecord *declaration, u32 declaration_va) {
+  (void)declaration;
+  if (const uint64_t key = VertexBufferKey(device)) {
+    if (g_vb_declarations.size() > 16384) {
+      g_vb_declarations.clear();
+      VbDeclMemoClear();
+    }
+    VertexBufferDeclaration &vb = *VbDeclFind(key, true);  // tw2de (2026-12-19, from mf2_nx): the memo
+    vb.declaration_va = declaration_va;
+    for (u32 stream = 0; stream < d3d::kMaxStreams; ++stream)
+      vb.strides[stream] = u32(device.U8(d3d::kDeviceOffsetStreamStrides + stream)) * 4;
+  }
+}
+
+#if defined(PLUME_DEKO3D)
+// tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast; mf2_nx's run cc1: 62 % of the draws change nothing but the mesh
+// against the draw before them, 16 % not even that, and DrawStateLocked has no hot spot: its cost is its length). A
+// draw that repeats the draw before it with another mesh: the chain hint says it follows that draw directly with no
+// device chunk changed but the vertex fetch constants' (chunk 29) and the two that hold the index buffer and the
+// stream sources (69-70; their other words, the targets, strides and textures 0-3, compared), the same primitive and
+// declaration capture, no other item run in between, the same command list. Everything DrawStateLocked derives from
+// the rest of the device is then what the draw before derived, on these conditions, each the one the whole way
+// itself tests before it takes a memo of tw2de_renut_chain_reuse: the surface epoch and the targets' descriptor words
+// (targets, key, framebuffer), the texture frame and epochs and each bound texture's header (texture words; a
+// sampled slot with no texture set must still have none), the
+// dynamic resolution's factor, the tiles and the replay's predication (viewport), the pipeline lookups and the
+// prebuild epoch (pipeline), the A/B half. The shaders are looked up again and must be the same records, and the
+// float constants must give no memexport stream. What is done: the texture memo hit's transitions and counters,
+// the vertex buffer's declaration noted, the indices
+// (PrepareGeometry), the float constants pushed, the shared constants' first-vertex word, the targets bound
+// (BindTargets: their layouts, the same framebuffer), the streams (BindStreams),
+// the counters, the draw call: the commands the whole way would record for it, less the binds that repeat what is
+// bound. Armed by a plain draw only (DrawStateLocked's end: the "not armed" reasons of MeshRepeatReport).
+// tw2de_mesh_repeat_verify: such draws go the whole way and what it made is compared with what was held.
+constexpr u32 kMeshWordsBegin = (d3d::kDeviceOffsetIndexBuffer / 64) * 64;
+constexpr u32 kMeshChunkA = ChainChunkOf(d3d::kDeviceOffsetIndexBuffer);
+constexpr u32 kMeshChunkB = ChainChunkOf(d3d::kDeviceOffsetStreamSources + 4 * 15);
+static_assert(kMeshChunkA >= 64 && kMeshChunkB == kMeshChunkA + 1 && kMeshChunkB < 128);
+static_assert(ChainChunkOf(d3d::kDeviceOffsetStreamSources) == kMeshChunkA);
+static_assert(d3d::kDeviceOffsetIndexBuffer + 4 <= d3d::kDeviceOffsetStreamSources);
+static_assert(d3d::kDeviceOffsetStreamSources + 64 - kMeshWordsBegin <= 128);
+static_assert(ChainChunkOf(d3d::kDeviceOffsetRenderTargets) == kMeshChunkA &&
+              ChainChunkOf(d3d::kDeviceOffsetDepthStencil) == kMeshChunkA);
+constexpr uint64_t kMeshHeadChunks = 1ull << 29;  // the vertex fetch constants of streams 0-7 (device bytes 1856-1919)
+constexpr uint64_t kMeshTailChunks = (1ull << (kMeshChunkA - 64)) | (1ull << (kMeshChunkB - 64));
+struct MeshRepeat {
+  bool armed = false;
+  uint64_t seq = 0, serial = 0, generation = 0, framebuffer_epoch = 0;
+  DrawCall call;
+  plume::RenderCommandList *cmd = nullptr;
+  const ShaderRecord *vs = nullptr, *ps_found = nullptr;
+  const VertexDeclarationRecord *declaration = nullptr;
+  u32 declaration_va = 0;
+  const u32 *vs_used = nullptr, *ps_used = nullptr;
+  const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
+  u8 words[128] = {};  // device bytes from kMeshWordsBegin (chunks 69-70)
+  Targets targets;
+  u32 color_count = 0;  // the colour targets it writes
+  HostSurface *colors[d3d::kMaxRenderTargets] = {};
+  bool depth_counts = false, stencil_used = false, depth_only = false;
+  bool depth_stencil_only = false, depth_readonly = false;  // tw2de (2026-12-19, from mf2_nx; tw2de_depth_handover_readonly)
+  u32 null_slots = 0;          // the sampled slots with no texture set (bit r = slot r)
+  bool textures_memo = false;  // g_textures_reuse was the draw's (every sampled slot had a header)
+  bool drs_note = false, drs_geometry = false;
+  bool kind[4] = {};  // CountDrawKind's
+  plume::RenderPipeline *pipeline = nullptr;
+};
+MeshRepeat g_mesh_repeat;
+// tw2de_mesh_repeat_verify: what the draw before made, kept only for the comparison.
+struct MeshRepeatHeld {
+  SharedConstants sc;
+  PipelineKey key{};
+  ViewportState viewport;
+};
+MeshRepeatHeld g_mesh_held;
+struct MeshRepeatStats {
+  uint64_t draws = 0, served = 0, dropped = 0, not_armed = 0, verified = 0, differed = 0, left_early = 0;
+  uint64_t raced = 0;        // (verify) only the pipeline differed, the prebuild epoch having moved since the check
+  uint64_t check_epoch = 0;  // (verify) the prebuild epoch when the mesh repeat's test passed
+  uint64_t refused[16] = {}, unarmed[16] = {};
+  bool left_pending = false;
+};
+MeshRepeatStats g_mesh_stats;
+
+// With log_diagnostics, every 2^18 draws (then counted anew). "refused": an armed mesh repeat that did not take the
+// draw, by MeshRepeatDrawLocked's reason; "not armed": the whole-way draws that could not be followed, by the arm's
+// condition (a draw can fail several).
+void MeshRepeatReport() {
+  MeshRepeatStats &st = g_mesh_stats;
+  if ((st.draws & 0x3FFFF) != 0)
+    return;
+  static const bool on = REXCVAR_GET(tw2de_mesh_repeat_fast) || REXCVAR_GET(tw2de_mesh_repeat_verify);
+  if (on && REXCVAR_GET(log_diagnostics)) {
+    std::string refused, unarmed;
+    for (u32 i = 1; i < 16; ++i)
+      if (st.refused[i])
+        refused += fmt::format(" {}:{:.1f}%", i, 100.0 * double(st.refused[i]) / double(st.draws));
+    for (u32 i = 0; i < 16; ++i)
+      if (st.unarmed[i])
+        unarmed += fmt::format(" {}:{:.1f}%", i, 100.0 * double(st.unarmed[i]) / double(st.draws));
+    RGPU_INFO("[mesh repeat] {} draws: {:.1f}% served, {} dropped; verify: {} checked, {} differed, {} with a "
+              "pipeline that came in meanwhile, {} left before the end; refused (1 not the next draw, 2 another chunk, 3 the call, 4 a target, stride or texture "
+              "word, 5 dump or profile, 6 surfaces, 7 a handed target, 8 viewport, 9 textures, 10 pipeline, 11 "
+              "exports or carries, 12 list, 13 shaders, 14 memexport):{}; not armed (1 not pushed or no "
+              "chain, 2 export, tessellation or UP, 3 points or rectangles, 4 diagnostics, motion, promotion "
+              "or fur, 5 skin once or early FSR, 6 declaration, 7 fetch data, 8 shaders, 9 screen space, 10 "
+              "textures, 11 memos, 12 targets, 13 instances):{}",
+              st.draws, 100.0 * double(st.served) / double(st.draws), st.dropped, st.verified, st.differed,
+              st.raced, st.left_early, refused.empty() ? std::string(" -") : refused,
+              unarmed.empty() ? std::string(" -") : unarmed);
+  }
+  const bool pending = st.left_pending;
+  const uint64_t check_epoch = st.check_epoch;
+  st = MeshRepeatStats{};
+  st.left_pending = pending;
+  st.check_epoch = check_epoch;
+}
+
+// The mesh repeat and the chain's memos stay those of the chain's last draw (one that changed nothing they read).
+void MeshRepeatAdvance(uint64_t seq, uint64_t serial) {
+  MeshRepeat &m = g_mesh_repeat;
+  if (!m.armed)
+    return;
+  m.seq = seq;
+  m.serial = serial;
+  g_targets_reuse.seq = seq;
+  g_viewport_reuse.seq = seq;
+  if (m.textures_memo)
+    g_textures_reuse.seq = seq;
+  g_key_reuse.seq = seq;
+  g_pipeline_reuse.seq = seq;
+}
+
+// The modes a mesh repeat is not made in (a GPU profile's timed frame, a frame dump, the flat probe, the watch,
+// motion vectors, promotion, fur shells), looked at once a texture frame: they change between frames.
+bool MeshPlainModesLocked() {
+  static uint64_t frame = ~uint64_t(0);
+  static bool plain = false;
+  const uint64_t now = TextureFrameLocked();
+  if (now != frame) {
+    frame = now;
+    plain = !gpu_profile::Timed() && !FrameDumpOn() && !WatchOn() && MotionMode() == 0 &&
+            !OutputPromotionOn() && tw2de::renut_gpu::FurShellEvery() <= 1 &&
+            tw2de::renut_gpu::PortraitFurShellEvery() <= 1;
+  }
+  return plain;
+}
+
+// The pixel shaders DrawStateLocked treats on their own (the copies, restores and final passes): never followed.
+bool MeshPlainPs(const ShaderRecord *ps) {
+  if (!ps)
+    return true;
+  switch (ps->hash) {
+  case kTw2FinalPs:              // tw2de (2026-12-19): FSR 3.1 before it and the output phase with it
+  case 0x7BF017D4962F5915ull:  // tw2de (2026-12-19): the half-size depth copy (tw2de_half_depth_skip_copy)
+  case kSceneCopyPs:
+  case kGameUpscalePs:
+  case 0x9172595C7ECD7A5Dull:
+  case 0x8585ADA1DD5E973Aull:
+  case 0xEC4C50672C27D4E7ull:
+    return false;
+  default:
+    return true;
+  }
+}
+
+// 1: drawn. 0: dropped, where the whole way would drop it. 2 (dry, tw2de_mesh_repeat_verify): it would be taken.
+// Below 0: not taken (MeshRepeatReport's "refused" numbers); nothing was done, the draw goes the whole way.
+int MeshRepeatDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay, bool dry) {
+  MeshRepeat &m = g_mesh_repeat;
+  const ChainHint &hint = g_chain_hint;
+  const uint64_t serial = render_thread::ItemSerial();
+  if (!replay || !replay->vs_dirty || hint.seq != m.seq + 1 || serial != m.serial + 1)
+    return -1;
+  if ((hint.changed[0] & ~kMeshHeadChunks) | (hint.changed[1] & ~kMeshTailChunks))
+    return -2;
+  if (call.primitive != m.call.primitive || call.indexed != m.call.indexed || call.tessellation || call.up_vertices ||
+      call.up_indices)
+    return -3;
+  const GuestDevice device(device_state);
+  if (!device.valid())
+    return -3;
+  if (hint.changed[1] & kMeshTailChunks) {
+    // The two chunks' words besides the index buffer and the stream sources.
+    const u8 *now = device_state + kMeshWordsBegin;
+    const u32 index_at = d3d::kDeviceOffsetIndexBuffer - kMeshWordsBegin;
+    const u32 streams_at = d3d::kDeviceOffsetStreamSources - kMeshWordsBegin;
+    if (std::memcmp(now, m.words, index_at) != 0 ||
+        std::memcmp(now + index_at + 4, m.words + index_at + 4, streams_at - index_at - 4) != 0 ||
+        std::memcmp(now + streams_at + 64, m.words + streams_at + 64, sizeof(m.words) - streams_at - 64) != 0)
+      return -4;
+  }
+  if (!MeshPlainModesLocked() || g_dump.probe_target || !g_dump.pending.empty())
+    return -5;
+  // The targets, the key and the framebuffer: as their memos' hits test.
+  const uint64_t surface_epoch = SurfaceEpochLocked();
+  if (g_targets_reuse.epoch != surface_epoch || g_key_reuse.surface_epoch != surface_epoch ||
+      m.framebuffer_epoch != FramebufferEpochLocked())
+    return -6;
+  for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i) {
+    u32 words[4];
+    SurfaceDescWords(g_targets_reuse.va[i], words);
+    if (std::memcmp(words, g_targets_reuse.desc[i], sizeof(words)) != 0)
+      return -6;
+  }
+  const Targets &targets = m.targets;
+  if (targets.depth && targets.depth->handed)
+    return -7;
+  for (u32 i = 0; i < targets.color_count; ++i)
+    if (targets.colors[i]->handed)
+      return -7;
+  // The viewport's.
+  if (g_viewport_reuse.drs != g_drs_factor || g_viewport_reuse.tiles != g_tiles.size() ||
+      g_viewport_reuse.predication != g_replay_predication)
+    return -8;
+  // The texture words'.
+  const TexturesReuse &tr = g_textures_reuse;
+  if (tr.frame != TextureFrameLocked() || tr.epoch != g_texture_epoch || tr.depth_epoch != g_depth_epoch)
+    return -9;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (!(tr.mask & (1u << r)))
+      continue;
+    const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    if ((m.null_slots >> r) & 1u) {  // no texture set then: none now (BindTextureLocked's answer for none)
+      if (va)
+        return -9;
+      continue;
+    }
+    const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr;
+    if (!header || std::memcmp(tr.header[r], &header->Format, sizeof(tr.header[r])) != 0)
+      return -9;
+  }
+  // The pipeline's, and the key's A/B half.
+  if (g_key_reuse.ab_off != tw2de::renut_gpu::g_ab_off.load(std::memory_order_relaxed) ||
+      g_pipeline_reuse.lookups != PipelineLookupsLocked() || g_pipeline_reuse.epoch != PrebuildEpochLocked())
+    return -10;
+  if (AnyPendingExports() || g_colour_take_pending_count)  // tw2de (2026-12-19, from mf2_nx): no surface carries here
+    return -11;
+  const auto count = [] {  // as DrawStateLocked's start counts every draw
+    ++g_trace_draws;
+    guest_gpu::NewDrawLocked();
+    g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
+  };
+  if (!Video::EnsureCommandListLocked()) {
+    if (dry)
+      return -12;
+    count();
+    return 0;
+  }
+  VideoState &s = State();
+  if (s.command_list != m.cmd || m.generation != s.list_generation || g_bound.generation != s.list_generation ||
+      !g_bound.pushed_shared_valid)
+    return -12;
+  ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  if (!vs || vs != m.vs || ps != m.ps_found || device.U32(d3d::kDeviceOffsetVertexDeclaration) != m.declaration_va)
+    return -13;
+  {  // tw2de (2026-12-19, from mf2_nx): without declaration captures, the record the whole way would take now
+    const VertexDeclarationRecord *now = g_last_declaration_va == m.declaration_va ? g_last_declaration : nullptr;
+    if (!now)
+      now = NativeDeclarationLocked(m.declaration_va);
+    if (now != m.declaration)
+      return -13;
+  }
+  const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
+  FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
+  MemExportStream exports[kMaxMemExportStreams];
+  u32 export_count = 0;
+  GatherMemExportStreams(vs->entry, vs_constants, exports, export_count);
+  if (ps)
+    GatherMemExportStreams(ps->entry, ps_constants, exports, export_count);
+  if (export_count)
+    return -14;
+  if (dry)
+    return 2;
+
+  const rtw::Scope rtw_draw(rtw::kDraw);
+  // The texture memo hit's work, done again for each slot as the whole way does it (its transitions and counters).
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (!(tr.mask & (1u << r)))
+      continue;
+    const BindEffects &fx = tr.fx[r];
+    for (HostTexture *tex : fx.transition)
+      if (tex)
+        TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
+    if (fx.handover_surface)
+      TransitionSurfaceLocked(fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
+    if (fx.handover_image)
+      TransitionDepthImageLocked(*fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
+    if (fx.float_sampled)
+      tw2de::renut_gpu::CountDepthFloatSampled();
+    if (fx.words_viewed)
+      tw2de::renut_gpu::CountDepthWords(true);
+  }
+  count();
+  NoteVbDeclarationLocked(device, m.declaration, m.declaration_va);
+  if (m.depth_only)
+    tw2de::renut_gpu::CountDepthOnly();
+  NoteOverlayResolutionsLocked(targets.depth, targets.color_count != 0);
+  if (m.drs_note)
+    DrsNoteSceneDraw(m.drs_geometry);
+  Geometry geometry;
+  if (!PrepareGeometry(device, call, geometry))
+    return 0;
+  plume::RenderCommandList *cmd = m.cmd;
+  PushFloatConstants(cmd, vs_constants, m.vs_used, g_bound.pushed_vs, m.vs_entry, g_pushed_buffers.address);
+  PushFloatConstants(cmd, ps_constants, m.ps_used, g_bound.pushed_ps, m.ps_entry,
+                     g_pushed_buffers.address + kPushedFloatStride);
+  g_bound.vs_constants.replay = 0;
+  g_bound.ps_constants.replay = 0;
+  tw2de::renut_gpu::CountPushedConstants(1, 2);
+  // The shared constants: the draw before's, but for the first vertex (its 64-byte line alone compared and pushed).
+  PushSharedFirstVertex(cmd, geometry.first_vertex);
+  tw2de::renut_gpu::CountSharedConstants(false);
+  if (DiagCountsOn())
+    tw2de::renut_gpu::CountDrawKind(m.kind[0], m.kind[1], m.kind[2], m.kind[3]);
+  // The targets, as the whole way binds them at every draw (their layouts after the textures'; the same framebuffer).
+  g_colour_ho_draw_checked = true;
+  g_draw_depth_readonly = m.depth_readonly;  // tw2de (2026-12-19, from mf2_nx; tw2de_depth_handover_readonly): as the draw it follows
+  const bool bound = BindTargets(targets);
+  g_draw_depth_readonly = false;
+  g_colour_ho_draw_checked = false;
+  if (!bound)
+    return 0;
+  if (g_bound.pipeline != m.pipeline || !g_bound.layout || !g_bound.viewport_set) {
+    static uint32_t logged = 0;  // nothing here can reset them (no carry pending, no hand-over): told if it happens
+    if (logged++ < 8)
+      RGPU_WARN("[mesh repeat] the bindings were reset inside a mesh repeat (pipeline {}, layout {}, viewport {})",
+                g_bound.pipeline == m.pipeline, g_bound.layout, g_bound.viewport_set);
+  }
+  GpuStreams gpu_streams;  // none: no export is pending
+  if (!BindStreams(device, call, *vs, nullptr, m.declaration->layout, m.declaration->layout_hash, geometry,
+                   gpu_streams))
+    return 0;
+  for (u32 i = 0; i < m.color_count; ++i)
+    ++m.colors[i]->writes;
+  if (m.depth_counts) {
+    ++targets.depth->writes;
+    targets.depth->stencil_only_writes += m.depth_stencil_only;  // tw2de (2026-12-19, from mf2_nx; tw2de_depth_handover_readonly)
+  }
+  Video::NoteDrawLocked();
+  if (geometry.indexed) {
+    SetIndexBuffer(cmd, geometry.index_view);
+    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, 0, 0, 0);
+  } else {
+    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
+  }
+  m.call = call;
+  MeshRepeatAdvance(hint.seq, serial);
+  return 1;
+}
+#else
+inline void MeshRepeatAdvance(uint64_t, uint64_t) {}
+#endif
+
+// tw2de (2026-12-19, from mf2_nx, diagnostic: tw2de_diag_chain_classes): what each draw changed against the draw before it, as a set
+// of kinds (the chain hint's chunks, the device's geometry and target words, the call); the sets counted, the
+// commonest logged every 2^19 draws (then counted anew). The kinds, one letter each: h no hint from the draw before,
+// F the vertex fetch constants (chunk 29), T the texture fetch constants (chunks 18-28), o another chunk, R the render
+// state (chunks 30-58), D the declaration's chunks (59-68), I the index buffer, G the targets, S the stream sources or
+// strides, X the textures, P the shaders (chunk 73 on), s another item ran in between, p another primitive or
+// indexing, r another range, u UP data or tessellation, N no replayed constants, Q served by the repeat fast path,
+// M by the mesh repeat.
+bool ChainClassesOn() {
+  static std::atomic<int8_t> on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool on = tw2de::OnceFlag(on_flag, [&] { return REXCVAR_GET(tw2de_diag_chain_classes); });
+  return on;
+}
+void ChainClassesNote(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay, int served) {
+  struct Prev {
+    bool has = false;
+    uint64_t seq = 0, serial = 0;
+    u32 index_buffer = 0, targets[5] = {}, streams[16] = {}, textures[4] = {};
+    u8 strides[16] = {};
+    DrawCall call;
+  };
+  static Prev prev;
+  static std::unordered_map<u32, uint64_t> counts;
+  static uint64_t draws = 0;
+  const GuestDevice device(device_state);
+  if (!device.valid())
+    return;
+  const ChainHint &h = g_chain_hint;
+  const auto chunks = [&h](u32 first, u32 last) {
+    for (u32 c = first; c <= last; ++c)
+      if ((h.changed[c / 64] >> (c % 64)) & 1)
+        return true;
+    return false;
+  };
+  Prev now;
+  now.has = true;
+  now.seq = h.seq;
+  now.serial = render_thread::ItemSerial();
+  now.call = call;
+  now.index_buffer = device.U32(d3d::kDeviceOffsetIndexBuffer);
+  for (u32 i = 0; i < 4; ++i)
+    now.targets[i] = device.U32(d3d::kDeviceOffsetRenderTargets + 4 * i);
+  now.targets[4] = device.U32(d3d::kDeviceOffsetDepthStencil);
+  for (u32 i = 0; i < 16; ++i) {
+    now.streams[i] = device.U32(d3d::kDeviceOffsetStreamSources + 4 * i);
+    now.strides[i] = device.U8(d3d::kDeviceOffsetStreamStrides + i);
+  }
+  for (u32 i = 0; i < 4; ++i)
+    now.textures[i] = device.U32(d3d::kDeviceOffsetTextures + 4 * i);
+  u32 m = 0;
+  if (!h.seq || !prev.has || h.seq != prev.seq + 1) {
+    m = 1u << 0;
+  } else {
+    const bool index_buffer = now.index_buffer != prev.index_buffer;
+    const bool targets = std::memcmp(now.targets, prev.targets, sizeof(now.targets)) != 0;
+    const bool streams = std::memcmp(now.streams, prev.streams, sizeof(now.streams)) != 0 ||
+                         std::memcmp(now.strides, prev.strides, sizeof(now.strides)) != 0;
+    const bool textures03 = std::memcmp(now.textures, prev.textures, sizeof(now.textures)) != 0;
+    m |= chunks(29, 29) ? 1u << 1 : 0;
+    m |= chunks(18, 28) ? 1u << 2 : 0;
+    m |= chunks(0, 17) || (chunks(69, 70) && !index_buffer && !targets && !streams && !textures03) ? 1u << 3 : 0;
+    m |= chunks(30, 58) ? 1u << 4 : 0;
+    m |= chunks(59, 68) ? 1u << 5 : 0;
+    m |= index_buffer ? 1u << 6 : 0;
+    m |= targets ? 1u << 7 : 0;
+    m |= streams ? 1u << 8 : 0;
+    m |= chunks(71, 72) || textures03 ? 1u << 9 : 0;
+    m |= chunks(73, 127) ? 1u << 10 : 0;
+    m |= now.serial != prev.serial + 1 ? 1u << 11 : 0;
+    m |= call.primitive != prev.call.primitive || call.indexed != prev.call.indexed ? 1u << 12 : 0;
+    m |= call.start_index != prev.call.start_index || call.count != prev.call.count ||
+                 call.base_vertex != prev.call.base_vertex || call.start_vertex != prev.call.start_vertex
+             ? 1u << 13
+             : 0;
+  }
+  m |= call.tessellation || call.up_vertices || call.up_indices ? 1u << 14 : 0;
+  m |= !replay ? 1u << 15 : 0;
+  m |= served == 1 ? 1u << 16 : served == 2 ? 1u << 17 : 0;
+  prev = now;
+  ++counts[m];
+  if ((++draws & 0x7FFFF) != 0)
+    return;
+  std::vector<std::pair<uint64_t, u32>> order;
+  uint64_t total = 0, geometry_only = 0, fetch_only = 0, constants_only = 0;
+  for (const auto &[mask, n] : counts) {
+    order.emplace_back(n, mask);
+    total += n;
+    const u32 rest = mask & ~(3u << 16);
+    if (!(rest & ~((1u << 1) | (1u << 6) | (1u << 8) | (1u << 13))))
+      geometry_only += n;  // nothing but the mesh: fetch constants, index buffer, stream sources, range
+    if (!(rest & ~((1u << 1) | (1u << 13))))
+      fetch_only += n;  // nothing but the fetch constants and the range
+    if (!rest)
+      constants_only += n;  // nothing but float constants
+  }
+  std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+  static constexpr char kLetters[] = "hFToRDIGSXPspruNQM";
+  std::string line;
+  for (size_t i = 0; i < order.size() && i < 28; ++i) {
+    std::string name;
+    for (u32 b = 0; b < 18; ++b)
+      if ((order[i].second >> b) & 1)
+        name += kLetters[b];
+    line += fmt::format(" {}={:.1f}%", name.empty() ? std::string("-") : name, 100.0 * double(order[i].first) / double(total));
+  }
+  RGPU_INFO("[chain classes] {} draws, {} sets: only float constants {:.1f}%, only those and the fetch constants or "
+            "the range {:.1f}%, only those and the index buffer or the stream sources {:.1f}% |{}",
+            total, order.size(), 100.0 * double(constants_only) / double(total),
+            100.0 * double(fetch_only) / double(total), 100.0 * double(geometry_only) / double(total), line);
+  counts.clear();
+}
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
     static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
@@ -8814,12 +9397,53 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         r.cmd->drawInstanced(r.count, r.instances, 0, 0);
       r.seq = hint.seq;
       r.serial = serial;
+      MeshRepeatAdvance(hint.seq, serial);  // tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast): still armed after a repeat
+      if (ChainClassesOn())  // tw2de (2026-12-19, from mf2_nx, diagnostic)
+        ChainClassesNote(device_state, call, replay, 1);
       if ((++r.served & 0x3FFFF) == 0 && REXCVAR_GET(log_diagnostics))
         RGPU_INFO("[repeat] {} draws served as repeats of the draw before them so far (tw2de_repeat_draw_fast)", r.served);
       return true;
     }
     r.armed = false;
   }
+#if defined(PLUME_DEKO3D)
+  bool mesh_would = false;  // tw2de_mesh_repeat_verify: the mesh repeat would have taken this draw
+  static std::atomic<int8_t> mesh_any_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool mesh_any = tw2de::OnceFlag(mesh_any_flag, [&] { return REXCVAR_GET(tw2de_mesh_repeat_fast) || REXCVAR_GET(tw2de_mesh_repeat_verify); });
+  if (mesh_any) {  // tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast)
+    MeshRepeatStats &st = g_mesh_stats;
+    ++st.draws;
+    if (st.left_pending) {  // (verify) the whole way left the draw before its end
+      ++st.left_early;
+      st.left_pending = false;
+    }
+    if (g_mesh_repeat.armed) {
+      static std::atomic<int8_t> verify_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+      const bool verify = tw2de::OnceFlag(verify_flag, [&] { return REXCVAR_GET(tw2de_mesh_repeat_verify); });
+      const int taken = MeshRepeatDrawLocked(device_state, call, replay, verify);
+      if (taken == 0 || taken == 1) {
+        ++(taken ? st.served : st.dropped);
+        if (ChainClassesOn())  // (diagnostic: tw2de_diag_chain_classes)
+          ChainClassesNote(device_state, call, replay, 2);
+        MeshRepeatReport();
+        return taken == 1;
+      }
+      if (taken == 2) {
+        mesh_would = true;
+        st.left_pending = true;
+        st.check_epoch = PrebuildEpochLocked();
+      } else {
+        ++st.refused[std::min(-taken, 15)];
+        g_mesh_repeat.armed = false;
+      }
+    } else {
+      ++st.not_armed;
+    }
+    MeshRepeatReport();
+  }
+#endif
+  if (ChainClassesOn())  // tw2de (2026-12-19, from mf2_nx, diagnostic: tw2de_diag_chain_classes)
+    ChainClassesNote(device_state, call, replay, 0);
   const rtw::Scope rtw_draw(rtw::kDraw);  // tw2de (2026-11-05, [rtwork])
   const rtw::Scope rtw_replay_draw(rtw::g_in_replay ? rtw::kReplayDraws : rtw::kUnused);
   rtw::DrawSegments rtw_seg;  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
@@ -8827,7 +9451,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     InDraw() { rtw::g_in_draw = true; }
     ~InDraw() { rtw::g_in_draw = false; }
   } rtw_in_draw;
-  FrameDumpFlushLocked();  // tw2de: the previous draw's textures, read back before this draw records anything
+  // tw2de (2026-12-19, from mf2_nx, gameplay CPU): called only with something to do (a probe target or pending textures): with
+  // neither, FrameDumpFlushLocked and its probe return at once (the probe clears an already null target).
+  if (g_dump.probe_target || !g_dump.pending.empty())
+    FrameDumpFlushLocked();  // tw2de: the previous draw's textures, read back before this draw records anything
   ++g_trace_draws;
   guest_gpu::NewDrawLocked();  // tw2de (2026-10-30): the GPU's L2 invalidated once a draw at most, before its guest reads
   g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
@@ -8841,6 +9468,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const u32 declaration_va = device.U32(d3d::kDeviceOffsetVertexDeclaration);
   auto *ps = rtw::Timed(rtw::kDrawLookup,  // tw2de (2026-11-05, seen18, [rtwork])
                         [&] { return FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader); });
+  ShaderRecord *const ps_found = ps;  // tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast): as looked up (ps can be taken away below)
   // Without a declaration set, the shader fetches as D3DVertexShader_Bind
   // bound it, or else as its own vfetches describe (bundle meshes).
   const VertexDeclarationRecord *declaration = nullptr;
@@ -8860,16 +9488,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (!declaration)
       declaration = rtw::Timed(rtw::kDeclLookup, [&] { return NativeDeclarationLocked(declaration_va); });
     // tw2de (2026-11-08, real-time shadows): this vertex buffer's declaration and strides (g_vb_declarations).
-    if (declaration && !call.up_vertices) {
-      if (const uint64_t key = VertexBufferKey(device)) {
-        if (g_vb_declarations.size() > 16384)
-          g_vb_declarations.clear();
-        VertexBufferDeclaration &vb = g_vb_declarations[key];
-        vb.declaration_va = declaration_va;
-        for (u32 stream = 0; stream < d3d::kMaxStreams; ++stream)
-          vb.strides[stream] = u32(device.U8(d3d::kDeviceOffsetStreamStrides + stream)) * 4;
-      }
-    }
+    if (declaration && !call.up_vertices)
+      NoteVbDeclarationLocked(device, declaration, declaration_va);  // tw2de (2026-12-19, from mf2_nx): its own function
   } else if (vs && vs->bound_declaration) {
     declaration = vs->bound_declaration.get();
     shader_strides = vs->bound_strides;
@@ -8878,12 +9498,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                if (!vs || call.up_vertices || !vs->entry || !vs->entry->vertexInputCount)
                  return nullptr;
                const uint64_t key = VertexBufferKey(device);
-               const auto it = key ? g_vb_declarations.find(key) : g_vb_declarations.end();
-               if (it == g_vb_declarations.end())
+               VertexBufferDeclaration *const found = key ? VbDeclFind(key, false) : nullptr;  // tw2de (2026-12-19, from mf2_nx): the memo
+               if (!found)
                  return nullptr;
-               const VertexDeclarationRecord *record = NativeDeclarationLocked(it->second.declaration_va);
+               const VertexDeclarationRecord *record = NativeDeclarationLocked(found->declaration_va);
                if (record)
-                 shader_strides = it->second.strides;
+                 shader_strides = found->strides;
                return record;
              }()) {
     declaration = drawn;
@@ -9013,8 +9633,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12440-12459 in N&B, 12816-12835 in SA2) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'
   // descriptor words (which GetHostSurfaceLocked reads in guest memory) are the same.
-  static const bool targets_reuse_on = REXCVAR_GET(tw2de_renut_chain_reuse);
-  static const bool targets_verify = targets_reuse_on && REXCVAR_GET(tw2de_renut_chain_reuse_verify);
+  static std::atomic<int8_t> targets_reuse_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool targets_reuse_on = tw2de::OnceFlag(targets_reuse_on_flag, [&] { return REXCVAR_GET(tw2de_renut_chain_reuse); });
+  static std::atomic<int8_t> targets_verify_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool targets_verify = tw2de::OnceFlag(targets_verify_flag, [&] { return targets_reuse_on && REXCVAR_GET(tw2de_renut_chain_reuse_verify); });
   rtw_seg.Mark(2);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
   const ChainHint &chain = g_chain_hint;
   if (g_chain_stats_on) [[unlikely]] {  // TW2 (2026-11-13, diagnostic)
@@ -9046,7 +9668,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-11-11): so is the per-tile colour restore (ps 8585ADA1DD5E973A, the scene's resolve copied back
   // into the tile, before and after the opaque pass) when cvar tw2de_skip_tile_colour_restore: the host target
   // kept the scene; the copy read a texture resolved five times a frame (the left half flickered).
-  static const bool skip_colour_restore = REXCVAR_GET(tw2de_skip_tile_colour_restore);
+  static std::atomic<int8_t> skip_colour_restore_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static
+  const bool skip_colour_restore = tw2de::OnceFlag(skip_colour_restore_flag, [&] { return REXCVAR_GET(tw2de_skip_tile_colour_restore); });
   if (ps && (ps->hash == 0x9172595C7ECD7A5Dull || (skip_colour_restore && ps->hash == 0x8585ADA1DD5E973Aull))) {
     ClearRect tr{};
     if (PredicatedTile(device, tr))
@@ -9076,7 +9699,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // how many of them ran no FSR before the post-processing (with the last outcome, g_early_reason), and the resolves
   // noted then; cheap enough not to move the game's timing (the per-draw log hid a glitch at 1280x720 dynamic).
   {
-    static const bool stats = REXCVAR_GET(tw2de_diag_early_fsr_stats);
+    static std::atomic<int8_t> stats_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+    const bool stats = tw2de::OnceFlag(stats_flag, [&] { return REXCVAR_GET(tw2de_diag_early_fsr_stats); });
     if (stats) {
       static uint64_t frame = ~uint64_t(0);
       static bool scene = false, ran = false;
@@ -9322,7 +9946,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_shared_partial_clear): FillTextures writes all 128 texture and 32 sampler words (its
   // first loop, or the chain's copy of a previous draw's), so only what follows them is zeroed (848 of 1,360 bytes).
   static_assert(offsetof(SharedConstants, booleans) == sizeof(sc.texture_indices) + sizeof(sc.sampler_indices));
-  static const bool partial_clear = REXCVAR_GET(tw2de_renut_shared_partial_clear);
+  static std::atomic<int8_t> partial_clear_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool partial_clear = tw2de::OnceFlag(partial_clear_flag, [&] { return REXCVAR_GET(tw2de_renut_shared_partial_clear); });
   if (partial_clear)
     std::memset(&sc.booleans, 0, sizeof(sc) - offsetof(SharedConstants, booleans));
   else
@@ -9333,7 +9958,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // tw2de (2026-10-31): the shaders' own fetch filters (fetch_filters.h), the pixel shader's over the vertex
   // shader's; 'filters_key' tells the chain reuse below whether they are the previous draw's.
   rtw_seg.Mark(5);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  static const bool fetch_filters_on = REXCVAR_GET(tw2de_renut_fetch_filters);
+  static std::atomic<int8_t> fetch_filters_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool fetch_filters_on = tw2de::OnceFlag(fetch_filters_on_flag, [&] { return REXCVAR_GET(tw2de_renut_fetch_filters); });
   FetchFilterOverrides draw_filters;
   const FetchFilterOverrides *filters = nullptr;
   uint64_t filters_key = 0;
@@ -9354,7 +9980,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (!g_colour_cover.empty())
     ColourHandOverDrawStartLocked(device, call, vs, ps, targets, declaration, shader_strides);
   // TW2 (2026-11-14, tw2de_depth_handover_readonly): no depth write, or a depth test that never passes.
-  static const bool depth_readonly_on = REXCVAR_GET(tw2de_depth_handover_readonly);
+  static std::atomic<int8_t> depth_readonly_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static
+  const bool depth_readonly_on = tw2de::OnceFlag(depth_readonly_on_flag, [&] { return REXCVAR_GET(tw2de_depth_handover_readonly); });
   struct DepthReadonlyScope {
     ~DepthReadonlyScope() { g_draw_depth_readonly = false; }
   } depth_readonly_scope;
@@ -9368,18 +9995,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // memo would answer every bound slot as it did then: the device's fetch constants and texture words unchanged
   // (bytes 1152-1775, and the texture words: 12544-12647 in N&B, 12920-13023 in SA2), the same slots, frame, texture and depth epochs and depth target, and each bound
   // texture's header words the same. The memo hit's work is done again for each slot (its transitions and counters).
-  struct TexturesReuse {
-    uint64_t seq = 0, frame = 0, epoch = 0, depth_epoch = 0;
-    uint64_t filters_key = 0;  // tw2de (2026-10-31): the shaders' fetch filters it was filled with
-    u32 mask = 0;
-    const HostSurface *depth = nullptr;
-    bool depth_readonly = false;  // TW2 (2026-11-14, tw2de_depth_handover_readonly)
-    u32 header[32][6] = {};
-    BindEffects fx[32];
-    u32 indices[3][32] = {};
-    u32 samplers[32] = {};
-  };
-  static TexturesReuse treuse;
+  TexturesReuse &treuse = g_textures_reuse;  // tw2de (2026-12-19, from mf2_nx): at file scope (tw2de_mesh_repeat_fast reads it)
   // tw2de (2026-11-07): g_mag_linear for a colour target drawn larger than the guest's (the key with it).
   // TW2 (2026-11-14): not for a dynamic-resolution level's target (drawn smaller, its textures of its own size).
   g_mag_linear = targets.color_count && targets.colors[0] && targets.colors[0]->scale.code != 0 &&
@@ -9646,7 +10262,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
   rtw_seg.Mark(8);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  static const bool fetch_data_unread = REXCVAR_GET(tw2de_renut_fetch_data_unread);
+  static std::atomic<int8_t> fetch_data_unread_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool fetch_data_unread = tw2de::OnceFlag(fetch_data_unread_flag, [&] { return REXCVAR_GET(tw2de_renut_fetch_data_unread); });
   if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
     sc.vertex_fetch_data = 0;
     sc.vertex_fetch_bytes = 0;
@@ -9731,7 +10348,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                                     g_bound.pushed_shared_valid;
     // tw2de (2026-10-20, from sa2-nx, tw2de_renut_fetch_slots_skip): no fetches in this draw and none in the last push: both have
     // the fetch slots zero (sc is zeroed there; only UploadVertexFetchData writes them, for the fetch mask's bits).
-    static const bool fetch_slots_skip = REXCVAR_GET(tw2de_renut_fetch_slots_skip);
+    static std::atomic<int8_t> fetch_slots_skip_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+    const bool fetch_slots_skip = tw2de::OnceFlag(fetch_slots_skip_flag, [&] { return REXCVAR_GET(tw2de_renut_fetch_slots_skip); });
     const bool fetch_slots_equal = fetch_slots_skip && fetch_mask == 0 && g_held_fetch_slots_zero &&
                                    g_bound.pushed_shared_valid;
     rtw::Timed(rtw::kConstants, [&] {
@@ -9766,21 +10384,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // the clip planes, the destination, window, values and control packets), the shaders' cache entries, the
   // declaration's layout, the primitive, the instancing, the alpha test, the targets (their surfaces and the surface
   // epoch, which every target built, retired or rebound bumps) and the in-run A/B half.
-  struct KeyReuse {
-    uint64_t seq = 0;
-    const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
-    uint64_t layout_hash = 0, surface_epoch = 0;
-    u32 primitive = 0, alpha_test_func = 0, color_count = 0;
-    bool per_instance = false;
-    int ab_off = 0;
-    HostSurface *colors[d3d::kMaxRenderTargets] = {};
-    HostSurface *depth = nullptr;
-    PipelineKey key{};
-  };
   rtw_seg.Mark(9);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  static KeyReuse reuse;
-  static const bool reuse_on = REXCVAR_GET(tw2de_renut_chain_reuse);
-  static const bool reuse_verify = reuse_on && REXCVAR_GET(tw2de_renut_chain_reuse_verify);
+  KeyReuse &reuse = g_key_reuse;  // tw2de (2026-12-19, from mf2_nx): at file scope (tw2de_mesh_repeat_fast reads it)
+  static std::atomic<int8_t> reuse_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool reuse_on = tw2de::OnceFlag(reuse_on_flag, [&] { return REXCVAR_GET(tw2de_renut_chain_reuse); });
+  static std::atomic<int8_t> reuse_verify_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool reuse_verify = tw2de::OnceFlag(reuse_verify_flag, [&] { return reuse_on && REXCVAR_GET(tw2de_renut_chain_reuse_verify); });
   const ChainHint &hint = chain;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   const int ab_off = tw2de::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
@@ -9858,9 +10467,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       partial |= m != 0 && m != 0xF;
     }
     const bool exports = (vs->entry && vs->entry->memExportConstants[0]) || (ps && ps->entry && ps->entry->memExportConstants[0]);
-    tw2de::renut_gpu::CountDrawKind(no_colour && depth, no_colour && depth && sc.alpha_test_func == 7 &&
-                                    !key.alpha_to_coverage && ps != nullptr,
-                                    no_colour && !depth_writes && !stencil_writes && !exports, partial);
+    const bool kind[4] = {no_colour && depth,
+                          no_colour && depth && sc.alpha_test_func == 7 && !key.alpha_to_coverage && ps != nullptr,
+                          no_colour && !depth_writes && !stencil_writes && !exports, partial};
+    tw2de::renut_gpu::CountDrawKind(kind[0], kind[1], kind[2], kind[3]);
+#if defined(PLUME_DEKO3D)
+    std::memcpy(g_mesh_repeat.kind, kind, sizeof(kind));  // tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast)
+#endif
   }
   // tw2de (2026-10-25, tw2de_renut_upscale_filter): the game's upscale draw (its 1024x576 picture to 1280x720) with
   // Renut's pixel shader (1: shaders/deko3d/lanczos2_ps.glsl, 2: upscale_l15_ps.glsl) instead of the game's; the vertex
@@ -9964,15 +10577,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
   // since and no prebuilt pipeline came in (PipelineLookupsLocked): GetPipelineLocked would answer the same.
-  struct PipelineReuse {
-    uint64_t seq = 0, lookups = 0, epoch = 0;
-    plume::RenderPipeline *pipeline = nullptr;
-    // TW2 (2026-11-16): the key's reserved bits the pipeline was looked up with. Constant 914's bits come from the
-    // draw's textures and its motion word, which are not among the things 'reused' compares: another value, another
-    // pipeline (a draw after one without the bits took that one's pipeline, and its extras were not applied).
-    u32 reserved = 0;
-  };
-  static PipelineReuse preuse;
+  PipelineReuse &preuse = g_pipeline_reuse;  // tw2de (2026-12-19, from mf2_nx): at file scope (tw2de_mesh_repeat_fast reads it)
   plume::RenderPipeline *pipeline = nullptr;
   // tw2de (2026-10-20): the prebuild epoch read before the lookup, not after it: a worker that finished a specialised
   // pipeline between this draw's lookup (the generic one, its job not done yet) and the epoch read left the next draw
@@ -10214,9 +10819,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     gpu_profile::CountDraw(s, label);
   }
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_lean_diagnostics): the draw log's check once, not a call per draw.
-  static const bool draw_log = !REXCVAR_GET(tw2de_renut_lean_diagnostics) ||
-                               REXCVAR_GET(tw2de_renut_diag_draw_log_s) > 0 ||
-                               REXCVAR_GET(tw2de_diag_load_draw_log) > 0;
+  static std::atomic<int8_t> draw_log_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+  const bool draw_log = tw2de::OnceFlag(draw_log_flag, [&] { return !REXCVAR_GET(tw2de_renut_lean_diagnostics) || REXCVAR_GET(tw2de_renut_diag_draw_log_s) > 0 || REXCVAR_GET(tw2de_diag_load_draw_log) > 0; });
   if (draw_log)
     DrawLog(call, geometry, vs, ps, targets, key, sc, export_count, device);
   // tw2de (2026-10-19, tw2de_renut_resolve_skip): the targets this draw can write.
@@ -10240,7 +10844,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   Video::NoteDrawLocked();  // tw2de (2026-10-19, tw2de_deko3d_kick_submit): the open list's draws
   rtw_seg.Mark(12);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
   {  // TW2 (2026-11-13, tw2de_repeat_draw_fast): this draw as the one a repeat can follow
-    static const bool repeat_on = REXCVAR_GET(tw2de_repeat_draw_fast);
+    static std::atomic<int8_t> repeat_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static
+    const bool repeat_on = tw2de::OnceFlag(repeat_on_flag, [&] { return REXCVAR_GET(tw2de_repeat_draw_fast); });
     RepeatDraw &r = g_repeat;
     r.armed = false;
     if (repeat_on && pushed && replay && replay->vs_dirty && chain.seq && !export_count && !call.tessellation &&
@@ -10274,6 +10879,153 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       r.depth_stencil_only = r.depth_counts && !((repeat_dc & 2) && (repeat_dc & 4) && ((repeat_dc >> 4) & 7u) != 0u);
     }
   }
+#if defined(PLUME_DEKO3D)
+  {  // tw2de (2026-12-19, from mf2_nx, tw2de_mesh_repeat_fast): this draw as the one a mesh repeat can follow
+    static std::atomic<int8_t> mesh_verify_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+    const bool mesh_verify = tw2de::OnceFlag(mesh_verify_flag, [&] { return REXCVAR_GET(tw2de_mesh_repeat_verify); });
+    static std::atomic<int8_t> mesh_on_flag{-1};  // tw2de (2026-12-19, from mf2_nx): tw2de_once.h, not a guarded static (a load-acquire at every draw)
+    const bool mesh_on = tw2de::OnceFlag(mesh_on_flag, [&] { return REXCVAR_GET(tw2de_mesh_repeat_fast) || mesh_verify; });
+    MeshRepeat &m = g_mesh_repeat;
+    m.armed = false;
+    if (mesh_on && targets_reuse_on) {  // (off: nothing of this is done)
+      MeshRepeatStats &st = g_mesh_stats;
+      if (mesh_would) {  // tw2de_mesh_repeat_verify: what the whole way made against what the draw before had made
+        const MeshRepeatHeld &held = g_mesh_held;
+        st.left_pending = false;
+        ++st.verified;
+        SharedConstants same_sc = sc;
+        same_sc.tessellation[3] = held.sc.tessellation[3];  // the mesh's own word
+        u32 differs = 0;
+        differs |= vs != m.vs || ps_found != m.ps_found || declaration != m.declaration ? 1u : 0u;
+        differs |= vs_used != m.vs_used || ps_used != m.ps_used || vs->entry != m.vs_entry ||
+                           (ps ? ps->entry : nullptr) != m.ps_entry
+                       ? 2u
+                       : 0u;
+        differs |= pipeline != m.pipeline ? 4u : 0u;
+        differs |= std::memcmp(&key, &held.key, sizeof(key)) != 0 ? 8u : 0u;
+        differs |= std::memcmp(&same_sc, &held.sc, sizeof(sc)) != 0 ? 16u : 0u;
+        differs |= std::memcmp(&viewport.viewport, &held.viewport.viewport, sizeof(viewport.viewport)) != 0 ||
+                           std::memcmp(&viewport.scissor, &held.viewport.scissor, sizeof(viewport.scissor)) != 0
+                       ? 32u
+                       : 0u;
+        differs |= !SameTargets(targets, m.targets) ? 64u : 0u;
+        differs |= export_count || fetch_mask || !pushed || geometry.instance_count != 1 || geometry.per_instance ||
+                           shader_strides
+                       ? 128u
+                       : 0u;
+        differs |= m.textures_memo && !textures_reused ? 256u : 0u;
+        differs |= cmd != m.cmd ? 512u : 0u;
+        // A pipeline worker finished between the test and the whole way's lookup (the prebuild epoch moved): the
+        // whole way took the new pipeline, the mesh repeat would have drawn with the one before, as the whole way
+        // does when the worker finishes a moment later. Counted apart.
+        if (differs == 4u && PrebuildEpochLocked() != st.check_epoch) {
+          differs = 0;
+          ++st.raced;
+        }
+        if (differs) {
+          ++st.differed;
+          static uint32_t logged = 0;
+          if (logged++ < 32) {
+            u32 line = ~0u;
+            for (u32 at = 0; at < sizeof(sc); at += 64)
+              if (std::memcmp(reinterpret_cast<const u8 *>(&same_sc) + at, reinterpret_cast<const u8 *>(&held.sc) + at,
+                              std::min<size_t>(64, sizeof(sc) - at)) != 0) {
+                line = at / 64;
+                break;
+              }
+            RGPU_WARN("[mesh repeat] verify: a draw the mesh repeat would take differs from what it held: {:03X} (1 "
+                      "shaders or declaration, 2 constant sets, 4 pipeline, 8 key, 16 shared constants (first line {}), "
+                      "32 viewport, 64 targets, 128 draw shape, 256 textures not reused, 512 list); vs {:016X} ps {:016X}",
+                      differs, int32_t(line), vs->hash, ps_found ? ps_found->hash : 0);
+          }
+        }
+      }
+      u32 why = 0;  // why this draw cannot be followed (bit numbers: MeshRepeatReport's "not armed")
+      const auto need = [&why](bool ok, u32 bit) {
+        if (!ok)
+          why |= 1u << bit;
+      };
+      need(pushed && replay && replay->vs_dirty && chain.seq, 1);
+      need(!export_count && !call.tessellation && !call.up_vertices && !call.up_indices, 2);
+      need(call.primitive != kPointList && call.primitive != kRectangleList, 3);
+      need(MeshPlainModesLocked() && !draw_log, 4);
+      need(!IsSkinOnceVs(vs->hash) && g_early_fsr.resolves.empty(), 5);
+      // tw2de (2026-12-19, from mf2_nx): no declaration captures here: the declaration the whole way took (the record
+      // table's or NativeDeclarationLocked's, by content); MeshRepeatDrawLocked takes the same one again.
+      need(g_decl_source == 1 && declaration_va && declaration && !shader_strides, 6);
+      need(fetch_mask == 0 && !fetch_window && sc.vertex_fetch_data == 0 && sc.vertex_fetch_bytes == 0, 7);
+      need(vs->entry && !vs->entry->textureFetchMask && MeshPlainPs(ps_found), 8);
+      need(!viewport.screen_space, 9);
+      // The textures: g_textures_reuse holds this draw's words (filled or taken above); a sampled slot with no texture
+      // set stays one (none of the memo's conditions is about it), any other has its header there.
+      u32 null_slots = 0;
+      bool slots_known = treuse.mask == texture_mask && tw2de::renut_gpu::CpuMemosOn();
+      for (u32 left = slots_known ? texture_mask : 0u; left && slots_known; left &= left - 1) {
+        const u32 r = u32(std::countr_zero(left));
+        if (r >= d3d::kTextureFetchSlots)
+          break;
+        const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+        if (!va)
+          null_slots |= 1u << r;
+        else
+          slots_known = GuestPtr<const d3d::BaseTexture>(va) != nullptr;
+      }
+      need(slots_known && (null_slots != 0 || treuse.seq == chain.seq), 10);
+      need(g_targets_reuse.seq == chain.seq && g_viewport_reuse.seq == chain.seq && reuse.seq == chain.seq &&
+               preuse.seq == chain.seq && pipeline && preuse.pipeline == pipeline,
+           11);
+      bool handed = targets.depth && targets.depth->handed;
+      for (u32 i = 0; i < targets.color_count; ++i)
+        handed |= !targets.colors[i] || targets.colors[i]->handed;
+      need(!handed && !targets.stand_in && g_colour_take_pending_count == 0, 12);
+      need(geometry.instance_count == 1 && !geometry.per_instance, 13);
+      if (why) {
+        for (u32 b = 0; b < 16; ++b)
+          st.unarmed[b] += (why >> b) & 1u;
+      } else {
+        m.armed = true;
+        m.seq = chain.seq;
+        m.serial = render_thread::ItemSerial();
+        m.generation = g_bound.generation;
+        m.call = call;
+        m.cmd = cmd;
+        m.vs = vs;
+        m.ps_found = ps_found;
+        m.declaration = declaration;
+        m.declaration_va = declaration_va;
+        m.vs_used = vs_used;
+        m.ps_used = ps_used;
+        m.vs_entry = vs->entry;
+        m.ps_entry = ps ? ps->entry : nullptr;
+        m.depth_only = ps_found && !ps;
+        m.null_slots = null_slots;
+        m.textures_memo = treuse.seq == chain.seq;
+        std::memcpy(m.words, device_state + kMeshWordsBegin, sizeof(m.words));
+        m.framebuffer_epoch = FramebufferEpochLocked();
+        m.targets = targets;
+        m.color_count = 0;
+        for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
+          if ((key.color_mask >> (4 * i)) & 0xF)
+            m.colors[m.color_count++] = targets.colors[i];
+        const u32 mesh_dc = key.depth_control;
+        m.depth_counts = targets.depth && (((mesh_dc & 2) && (mesh_dc & 4)) ||
+                                           ((mesh_dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0));
+        m.depth_stencil_only = m.depth_counts && !((mesh_dc & 2) && (mesh_dc & 4) && ((mesh_dc >> 4) & 7u) != 0u);
+        m.depth_readonly = g_draw_depth_readonly;  // tw2de (2026-12-19, from mf2_nx; tw2de_depth_handover_readonly)
+        m.stencil_used = targets.depth && (mesh_dc & 1);
+        m.drs_note = targets.depth && targets.color_count && targets.colors[0] &&
+                     (targets.colors[0]->scale.drs || targets.colors[0]->scale.sized);
+        m.drs_geometry = !viewport.screen_space && (u32(device.dev().m_ControlPacket.DepthControl) & 6u) == 6u;
+        m.pipeline = pipeline;
+        if (mesh_verify) {
+          g_mesh_held.sc = sc;
+          g_mesh_held.key = key;
+          g_mesh_held.viewport = viewport;
+        }
+      }
+    }
+  }
+#endif
   if (geometry.indexed) {
     SetIndexBuffer(cmd, geometry.index_view);
     // tw2de: instanced for a tessellation grid (tw2de_gpu_tess_grid); 1 for every other indexed draw.
@@ -10446,6 +11198,10 @@ void NoteOverlayResolutionsLocked(const HostSurface *depth, bool with_colour) {
     // tw2de (2026-11-08): the surface's size (its size word is one tile's with the game's predicated tiling: 400
     // wide at 1600x900), as drawn (2026-11-07, dynamic resolution).
     g_depth_sizes.Note(depth->scale.DrawnSize(depth->width), depth->scale.DrawnSize(depth->height));
+  // tw2de (2026-12-19, from mf2_nx): the clock read once every 256 calls (this runs at every draw: ~2,200 a frame), not at each.
+  static uint32_t calls = 0;
+  if ((++calls & 255u) != 0)
+    return;
   static auto last = std::chrono::steady_clock::now();
   const auto now = std::chrono::steady_clock::now();
   if (now - last < std::chrono::seconds(1))
