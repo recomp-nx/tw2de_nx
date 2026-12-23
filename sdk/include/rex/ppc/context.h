@@ -43,6 +43,13 @@ namespace rex::ppc {
 // element: 4.5% of all CPU samples in the prologue. The only difference: a VMX result or input below 2^-126 is kept
 // (denormal) instead of flushed to zero. Set once, before any guest thread runs.
 extern bool g_flush_mode_fixed;
+// tw2de (2026-12-23, from FNXF XIII-LR and XIII-2's C-4): on the Switch the mode is fixed at build time
+// (REX_FLUSH_MODE_FIXED_CONST): the four checks below are empty instead of a load of the cached word, a test and a
+// branch each (48,802 of them in the generated code). switch_flush_mode_fixed = false is then ignored (xthread.cpp
+// says so). REX_FLUSH_MODE_SWITCHABLE (compile time) brings the checks back.
+#if defined(__SWITCH__) && !defined(REX_FLUSH_MODE_SWITCHABLE)
+#define REX_FLUSH_MODE_FIXED_CONST 1
+#endif
 }  // namespace rex::ppc
 
 namespace rex::ppc {
@@ -299,6 +306,9 @@ struct FPSCRRegister {
   }
 
   inline void enableFlushModeUnconditional() noexcept {
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+    return;
+#endif
     if (g_flush_mode_fixed) [[likely]]
       return;  // TW2 (2026-11-12): switch_flush_mode_fixed
     REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
@@ -308,6 +318,9 @@ struct FPSCRRegister {
   }
 
   inline void disableFlushModeUnconditional() noexcept {
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+    return;
+#endif
     if (g_flush_mode_fixed) [[likely]]
       return;  // TW2 (2026-11-12): switch_flush_mode_fixed
     REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
@@ -317,6 +330,9 @@ struct FPSCRRegister {
   }
 
   inline void enableFlushMode() noexcept {
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+    return;
+#endif
     if ((csr & FlushMask) != FlushMask && !g_flush_mode_fixed) [[unlikely]] {
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
       csr = (csr | FlushMask) & ~RoundMaskVal;
@@ -325,6 +341,9 @@ struct FPSCRRegister {
   }
 
   inline void disableFlushMode() noexcept {
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+    return;
+#endif
     if ((csr & FlushMask) != 0 && !g_flush_mode_fixed) [[unlikely]] {
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
       csr = (csr & ~(FlushMask | RoundMaskVal)) | guest_round;

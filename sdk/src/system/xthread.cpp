@@ -875,6 +875,11 @@ void XThread::Execute() {
   {
     static const bool fixed = [] {
       rex::ppc::g_flush_mode_fixed = REXCVAR_GET(switch_flush_mode_fixed);
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+      if (!rex::ppc::g_flush_mode_fixed)
+        REXSYS_WARN("[threads] switch_flush_mode_fixed = false ignored: this build has the mode fixed at compile time");
+      rex::ppc::g_flush_mode_fixed = true;
+#endif
       REXSYS_INFO("[threads] switch_flush_mode_fixed: {}", rex::ppc::g_flush_mode_fixed);
       return rex::ppc::g_flush_mode_fixed;
     }();

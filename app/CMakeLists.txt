@@ -74,6 +74,15 @@ endif()
 # The release cannot number them too: GCC crashes at -fprofile-use on a file with a C++ thunk when it does
 # (read_thunk_profile; threading_posix.cpp, "internal compiler error: Segmentation fault").
 set(TW2DE_PGO_ID --param=profile-func-internal-id=1 -ftest-coverage)
+# tw2de (2026-12-23, from FNXF XIII-LR): app/indirect_census_on.txt: a diagnostic build, every indirect call of the game
+# reports its target (tools/indirect_calls.py, cpu/tw2de_indirect_census.cpp). app/cold_traps_off.txt: the trap helper as
+# the generator writes it (tools/pch_cold_traps.py).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/indirect_census_on.txt")
+    add_compile_definitions(REX_INDIRECT_CENSUS_ON=1)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cold_traps_off.txt")
+    add_compile_definitions(REX_TRAP_ATTR=)
+endif()
 if(TW2DE_PGO STREQUAL "generate")
     # 2026-10-22: no value profiling (-fno-profile-values): its indirect-call profiler in devkitA64's prebuilt libgcov
     # reads its thread-local through TPIDR_EL0, which Horizon does not set for homebrew (libnx's TLS is behind
@@ -160,6 +169,9 @@ set(TW2DE_SOURCES
     src/cpu/tw2de_switch_ui_core.cpp
     src/cpu/tw2de_render_frame.cpp  # TW2 (2026-11-12): the render thread's refresh frames (the black frames)
     src/cpu/tw2de_native_reverb.cpp  # TW2 (2026-11-14): FMOD's reverb (sub_82968720) as native code
+    src/cpu/tw2de_native_pose.cpp  # TW2 (2026-12-23): the animation jobs' poses, bone matrices and palettes as native code
+    src/cpu/tw2de_indirect_census.cpp  # TW2 (2026-12-23): tw2de_diag_indirect_census (a build with app/indirect_census_on.txt)
+    src/cpu/tw2de_native_mix.cpp  # TW2 (2026-12-23): five functions of FMOD's mixer as native code
     src/cpu/tw2de_scene_size.cpp  # TW2 (2026-11-14): the game's 3D scene at another size (sub_82EF0328)
     src/cpu/tw2de_camera_speed.cpp  # TW2 (2026-11-16): the camera's input from the right stick scaled (sub_82E7A208)
     src/cpu/tw2de_job_check.cpp  # TW2 (2026-11-12): diagnostic of the job worker crash (tw2de_diag_jobs)
@@ -216,6 +228,33 @@ if(TW2DE_PORTABLE_FP)
     endforeach()
     message(STATUS "tw2de: TW2DE_PORTABLE_FP: the portable instruction helpers (diagnostic)")
 endif()
+
+# tw2de (2026-12-23, from FNXF XIII-LR): the prefetch rules in the generated code (tools/prefetch_ahead.py,
+# app/config/prefetch_ahead.txt, from the memtrace search on two Xenia recordings), compiled in with no run-time test.
+# OFF: the statements are nothing. TW2DE_PREFETCH_AHEAD_L2: every rule's line into the L2 only.
+option(TW2DE_PREFETCH_AHEAD "The prefetch rules in the generated code" ON)
+option(TW2DE_PREFETCH_AHEAD_L2 "With TW2DE_PREFETCH_AHEAD: every rule's line into the L2 only (a measurement)" OFF)
+# tw2de (2026-12-23, from FNXF XIII-LR): two run-time switches of the generated code fixed at compile time (each was a load
+# and a test at every site; tools/msr_fences.py, tools/guest_cas.py). Each option brings its run-time form back.
+option(TW2DE_GUEST_ATOMIC_LOCK_SWITCH "Diagnostic: the run-time guest lock mode (tw2de_guest_atomic_lock); OFF: mode 0" OFF)
+option(TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH "Diagnostic: the run-time dmb after the guest's atomic pairs (g_rex_atomic_legacy_barrier)" OFF)
+foreach(_t tw2de tw2de_recomp)
+    if(TARGET ${_t} AND TW2DE_GUEST_ATOMIC_LOCK_SWITCH)
+        target_compile_definitions(${_t} PRIVATE REX_GUEST_ATOMIC_LOCK_SWITCH=1)
+    endif()
+    if(TARGET ${_t} AND TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH)
+        target_compile_definitions(${_t} PRIVATE REX_ATOMIC_LEGACY_BARRIER_SWITCH=1)
+    endif()
+endforeach()
+foreach(_t tw2de tw2de_recomp)
+    if(TARGET ${_t} AND TW2DE_PREFETCH_AHEAD)
+        target_compile_definitions(${_t} PRIVATE TW2DE_PREFETCH_AHEAD=1)
+        if(TW2DE_PREFETCH_AHEAD_L2)
+            target_compile_definitions(${_t} PRIVATE TW2DE_PREFETCH_AHEAD_L2=1)
+        endif()
+    endif()
+endforeach()
+message(STATUS "tw2de: prefetch rules ${TW2DE_PREFETCH_AHEAD} (L2 only: ${TW2DE_PREFETCH_AHEAD_L2})")
 
 target_include_directories(tw2de PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/src/core"
     "${REXSDK_DIR}/thirdparty/stb")  # tw2de (2026-10-25): stb_image for the language pack's glyphs

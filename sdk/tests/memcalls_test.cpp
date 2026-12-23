@@ -23,7 +23,7 @@ void Fail(const char* what, uint32_t n, uint32_t a, uint32_t b) {
 template <uint32_t N>
 void CheckN(std::mt19937& rng) {
   // CopyConst against memmove, dst <= src (the case the helpers run) and disjoint ranges.
-  uint8_t buf[256], want[256];
+  uint8_t buf[512], want[512];  // game-code idea 64: sizes up to 256
   for (int d = 0; d < 80; d += 3) {
     for (int s = 0; s < 80; s += 5) {
       const bool overlap_smears = d > s && d - s < int(N);
@@ -61,11 +61,18 @@ void CheckAll(std::mt19937& rng, std::integer_sequence<uint32_t, Ns...>) {
   (CheckN<Ns + 1>(rng), ...);
 }
 
+// Game-code idea 64 (2026-12-09): the sizes over 64 the C runtime's calls in Beautiful Katamari use, and the edges.
+template <uint32_t... Ns>
+void CheckList(std::mt19937& rng) {
+  (CheckN<Ns>(rng), ...);
+}
+
 }  // namespace
 
 int main() {
   std::mt19937 rng(20261014);
   CheckAll(rng, std::make_integer_sequence<uint32_t, 64>{});
+  CheckList<65, 72, 76, 80, 88, 96, 100, 112, 127, 128, 129, 160, 168, 192, 200, 240, 255, 256>(rng);
   std::printf("memcalls_test: %llu checks, %llu differences\n", (unsigned long long)g_checks,
               (unsigned long long)g_failures);
   return g_failures ? 1 : 0;

@@ -42,6 +42,11 @@ FUNC = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 LOADS = {'lfs': 4, 'lfd': 8, 'lwz': 4, 'lhz': 2, 'lha': 2, 'lbz': 1, 'ld': 8, 'lwa': 4}
 KIND_SIZE = {'U8': 1, 'U16': 2, 'U32': 4, 'U64': 8, 'F32': 4}
 LOAD_EXPR = re.compile(r'REX_LOAD_D_(U8|U16|U32|U64|F32)\(([\w.]+)\.u32, (-?\d+)\)')
+# tw2de (2026-12-21, from FNXF XIII-2's 2026-11-18 via fnxf_xiii_lr): this generator's form too (the displacement added inside the macro).
+LOAD_EXPR_X2 = re.compile(r'REX_LOAD_(U8|U16|U32|U64|F32)\(([\w.]+)\.u32 \+ (-?\d+)\)')
+# tw2de (2026-12-21, from FNXF XIII-2's 2026-11-18 via fnxf_xiii_lr): only float and double loads here (as ro_constants.py --no-ints: the title update's import
+# records are not known to be where the disc xex's header says).
+FLOAT_ONLY = ('lfs', 'lfd')
 DFORM = re.compile(r'^(\w+),(-?\d+)\((r\d+)\)$')
 CTX_REG = re.compile(r'\bctx\.r(\d+)\b')
 M64 = (1 << 64) - 1
@@ -239,7 +244,7 @@ def main():
             ctx_regs = {int(r) for r in CTX_REG.findall('\n'.join(body)) if 14 <= int(r) <= 31}
             state_in, hooked = propagate(nodes, comments, chunks, ctx_regs)
             for k, (mn, ops) in enumerate(comments):
-                if mn not in LOADS or state_in[k] is None or hooked[k]:
+                if mn not in LOADS or mn not in FLOAT_ONLY or state_in[k] is None or hooked[k]:
                     continue
                 dm = DFORM.match(ops)
                 if not dm or dm.group(3) == 'r0':
@@ -256,7 +261,8 @@ def main():
                     stats['already'] += 1
                     continue
                 reg_name = re.compile(r'^(?:ctx\.)?(?:ll_|l_)?%s$' % dm.group(3))
-                hits = [(li, lm) for li, line in chunks[k] for lm in LOAD_EXPR.finditer(line)
+                hits = [(li, lm) for li, line in chunks[k]
+                        for lm in list(LOAD_EXPR.finditer(line)) + list(LOAD_EXPR_X2.finditer(line))
                         if int(lm.group(3)) == int(dm.group(2)) and reg_name.match(lm.group(2))]
                 if len(hits) != 1 or KIND_SIZE[hits[0][1].group(1)] != size:
                     continue
