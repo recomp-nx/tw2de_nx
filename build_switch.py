@@ -398,6 +398,7 @@ def build_codegen_tool(jobs, label='1/4 The code generator (rexglue, a PC progra
 
 
 MANIFEST = 'tw2de_manifest.toml'
+IMAGE = os.path.join(OUT, 'default_image.bin')  # tw2de (2026-12-21): the codegen's dump of the loaded image
 LAYOUT_FILE = os.path.join(GEN, 'code_layout.txt')  # tw2de (2026-10-29): the layout the generated code has
 
 
@@ -421,8 +422,19 @@ def codegen(rexglue, ignore_stamp=False, batched=False):
         with open(os.path.join(APP, manifest), 'w', encoding='utf-8') as f:
             f.write('# Made by build_switch.py --batched from %s for one codegen run; deleted after it.\n' % MANIFEST)
             f.write(text)
+    # tw2de (2026-12-21, from FNXF XIII-2's 2026-12-03 via fnxf_xiii_lr): REXGLUE_DUMP_IMAGE: the code generator writes the
+    # image it loaded (sdk/src/codegen/project_recompiler.cpp: after the load, before it looks whether the code is up to
+    # date, so also in a run that generates nothing; the DLL modules' as default_image.<module>.bin beside it), for
+    # tools/ro_constants.py and ro_constants_cfg.py (tools/post_codegen_switch.py). Without it the tree's constant loads
+    # stayed guest loads (2026-12-21).
+    env = dict(os.environ)
+    os.makedirs(os.path.dirname(IMAGE), exist_ok=True)
+    if os.path.isfile(IMAGE):
+        os.remove(IMAGE)  # an image of an earlier run (of another default.xex, say) is never taken for this one's
+    env['REXGLUE_DUMP_IMAGE'] = IMAGE
     try:
-        run([rexglue, 'codegen', manifest] + (['--ignore-stamp'] if ignore_stamp or switched else []), cwd=APP)
+        run([rexglue, 'codegen', manifest] + (['--ignore-stamp'] if ignore_stamp or switched else []), cwd=APP,
+            env=env)
     finally:
         if manifest != MANIFEST:
             try:
@@ -431,6 +443,9 @@ def codegen(rexglue, ignore_stamp=False, batched=False):
                 pass
     if not os.path.isfile(os.path.join(GEN, 'tw2de_init.cpp')):
         fail('codegen wrote no %s' % os.path.join(GEN, 'tw2de_init.cpp'))
+    if not os.path.isfile(IMAGE):
+        print('WARNING: the code generator wrote no %s (REXGLUE_DUMP_IMAGE): the read-only constants stay guest loads '
+              '(tools/post_codegen_switch.py skips ro_constants.py and ro_constants_cfg.py)' % IMAGE, flush=True)
     with open(LAYOUT_FILE, 'w') as f:
         f.write(layout + '\n')
 
