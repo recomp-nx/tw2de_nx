@@ -5,6 +5,8 @@
 #include <arm_neon.h>  // TW2 (2026-11-12): SwapEndian
 #endif
 #include "renut_engine/gpu/render/format.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include "renut_engine/gpu/backend/backend.h"      // tw2de (2026-10-19): IsDeko3D
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // tw2de (2026-10-19): Depth24On
@@ -71,7 +73,8 @@ plume::RenderFormat DepthTargetFormat() {
 // depth at least as finely as the console does, in half the bytes of ZF32_X24S8 (every depth and stencil test and
 // write of the main pass, the light volumes' stencil passes and the depth resolve).
 bool DepthF24UnormOn() {
-  static const bool on = REXCVAR_GET(tw2de_deko3d_depth_f24_unorm);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_deko3d_depth_f24_unorm)); });
   return on;
 }
 

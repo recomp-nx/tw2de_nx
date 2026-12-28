@@ -828,7 +828,7 @@ struct TicOverlay {
     // starts at 1280x720 and the game corrects it when choosing the video mode), so the overlay's RES
     // row can show up even before the first frame.
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
-    rex::ui::switch_saltynx::Update(0.0, 0.0, res >> 16, res & 0xFFFF, presented);
+    rex::ui::switch_saltynx::Update(0.0, 0.0, res >> 16, res & 0xFFFF);
   }
 
   // Once per second. `with_clocks` turns off the Reverse-NX part, which is better
@@ -851,8 +851,7 @@ struct TicOverlay {
       }
     }
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
-    rex::ui::switch_saltynx::Update(fps, how_many ? sum / double(how_many) : fps, res >> 16, res & 0xFFFF,
-                                        presented_now);
+    rex::ui::switch_saltynx::Update(fps, how_many ? sum / double(how_many) : fps, res >> 16, res & 0xFFFF);
     // Reverse-NX is also told that the game keeps asking for the mode (its overlay requires it to show the
     // controls). (The clock sysmodule is no longer asked for its docked clocks: sys-clk support was removed.)
     if (with_clocks)

@@ -6,6 +6,8 @@
 // draws its UI over it: the picture is copied into a texture of ours, and RCAS reads the copy and writes the target
 // (red, green and blue; the target keeps its alpha). Once a frame. Switch only (the GLSL host shaders).
 #include "renut_engine/gpu/render/fsr1.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <cmath>
 #include <memory>
@@ -133,7 +135,8 @@ bool Fsr1RcasRunLocked(HostSurface *surface) {
     return false;
   r.last_frame = frame;
   static const uint32_t kLabel = gpu_profile::Label("FSR1 RCAS");
-  static const float sharpness = float(std::exp2(-REXCVAR_GET(tw2de_fsr1_sharpness)));
+  static std::atomic<uint64_t> sharpness_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const float sharpness = rex::OnceValue<float>(sharpness_once_, [&] { return float(std::exp2(-REXCVAR_GET(tw2de_fsr1_sharpness))); });
   plume::RenderCommandList *cmd = s.command_list;
   gpu_profile::Mark(s, kLabel);
 

@@ -141,7 +141,6 @@ uint8_t g_last_fps = 0;
 float g_last_average = 0.0f;
 uint16_t g_last_width = 0;
 uint16_t g_last_height = 0;
-uint64_t g_last_frames = 0;
 // tw2de (2026-10-24): the game's file reads in the last second, bytes per second (NX-FPS's readSpeedPerSecond, which
 // the overlay shows as MiB/s). From RexIoBytesRead (kernel/xboxkrnl/xboxkrnl_io.cpp), once a second in Update.
 float g_last_read = 0.0f;
@@ -302,7 +301,8 @@ void SeedBlock(BlockFps* block) {
   block->fps_average = g_last_average;
   // tw2de (2026-10-24); 2026-10-27: never 0 (at least 1 byte a second), as asked.
   block->read_per_second = g_last_read < 1.0f ? 1.0f : g_last_read;
-  block->frame_number = g_last_frames;
+  // frame_number is Beat's alone (2026-12-28): written here too, from another count, once a second a frame had the
+  // number of the one before and the overlay missed it.
   FillLists(block->render, block->viewport, g_last_width, g_last_height,
             g_last_fps ? uint16_t(g_last_fps) : uint16_t(1));
   // The overlay computes its average from ticks[], not from fps_average: with the array at zero it shows
@@ -775,7 +775,7 @@ void Start() {
   }
 }
 
-void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames) {
+void Update(double fps_second, double fps_average, uint32_t width, uint32_t height) {
   // Remembered before publishing. If the block appears later (overlay opened afterwards, or SaltyNX
   // slow to hand out the memory), it is seeded with these values the moment it exists.
   const double cap = fps_second < 0.0 ? 0.0 : (fps_second > 255.0 ? 255.0 : fps_second);
@@ -785,7 +785,6 @@ void Update(double fps_second, double fps_average, uint32_t width, uint32_t heig
     g_last_width = uint16_t(width);
     g_last_height = uint16_t(height);
   }
-  g_last_frames = frames;
   {
     // tw2de (2026-10-24): the read speed over the time since the last call (about a second).
     static uint64_t last_bytes = 0, last_tick = 0;

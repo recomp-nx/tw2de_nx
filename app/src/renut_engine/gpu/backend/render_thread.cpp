@@ -2,6 +2,7 @@
  * @file    gpu/backend/render_thread.cpp
  */
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/lookahead.h"  // TW2 (2026-11-14, tw2de_lookahead)
 
@@ -245,8 +246,10 @@ void Execute(Item &item) {
 // the wait.
 constexpr size_t kRingRun = 256;
 void RunRing() {
-  static const bool batch_clock = REXCVAR_GET(tw2de_renut_batch_clock);
-  static const bool prefetch = REXCVAR_GET(tw2de_renut_prefetch_next);
+  static std::atomic<int8_t> batch_clock_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool batch_clock = rex::OnceFlag(batch_clock_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_batch_clock)); });
+  static std::atomic<int8_t> prefetch_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool prefetch = rex::OnceFlag(prefetch_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_prefetch_next)); });
   uint64_t pos = g_dequeue.load(std::memory_order_relaxed);
   for (;;) {
     if (!RingReady(pos)) {
@@ -376,12 +379,14 @@ void Run() {
     // first loading screen (a game thread's hook waits on the lock while the render thread's next item waits on it):
     // each item takes the lock on its own, as before.
     Clock::time_point start = Clock::now();
-    static const bool batch_clock = REXCVAR_GET(tw2de_renut_batch_clock);
+    static std::atomic<int8_t> batch_clock_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool batch_clock = rex::OnceFlag(batch_clock_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_batch_clock)); });
     if (batch_clock) {
       // tw2de (2026-10-20, from sa2-nx): the batch's start for every item (QueueFrame's item counts its frame up to itself from
       // there and leaves the rest of the batch to the next frame), one clock read at the end.
       g_item_start = start;
-      static const bool prefetch = REXCVAR_GET(tw2de_renut_prefetch_next);
+      static std::atomic<int8_t> prefetch_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+      const bool prefetch = rex::OnceFlag(prefetch_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_prefetch_next)); });
       const size_t n = batch.size();
       for (size_t i = 0; i < n; ++i) {
         if (prefetch && i + 1 < n)

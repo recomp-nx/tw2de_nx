@@ -7,6 +7,7 @@
  */
 
 #include <rex/system/wait_diag.h>  // tw2de (2026-10-25)
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <rex/platform.h>
 #include <rex/thread.h>
 
@@ -632,7 +633,8 @@ class PosixConditionBase {
   // thread_signal_skip_idle: the notify of a state change, given the waiter count read under mutex_ together with
   // that change. Without a waiter there is nothing to wake and the syscall is skipped (counted for the profiler).
   void WakeWaiters(uint32_t waiters) {
-    static const bool skip_idle = REXCVAR_GET(thread_signal_skip_idle);
+    static std::atomic<int8_t> skip_idle_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool skip_idle = rex::OnceFlag(skip_idle_once_, [&] { return bool(REXCVAR_GET(thread_signal_skip_idle)); });
     if (waiters != 0 || !skip_idle) {
       cond_.notify_all();
     } else {
@@ -756,7 +758,8 @@ class PosixCondition<Mutant> : public PosixConditionBase {
       const int64_t t0 = diag ? wd::Now() : 0;
       const bool released = count_.fetch_sub(1, std::memory_order_seq_cst) == 1;
       if (released) {
-        static const bool skip_idle = REXCVAR_GET(thread_signal_skip_idle);
+        static std::atomic<int8_t> skip_idle_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+        const bool skip_idle = rex::OnceFlag(skip_idle_once_, [&] { return bool(REXCVAR_GET(thread_signal_skip_idle)); });
         if (cond_waiters_.load(std::memory_order_seq_cst) != 0 || !skip_idle) {
           { std::lock_guard<std::mutex> lock(mutex_); }
           cond_.notify_all();

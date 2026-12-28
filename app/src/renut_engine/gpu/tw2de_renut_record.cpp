@@ -1,5 +1,6 @@
 // tw2de (package 28b): tw2de_renut_record_worker. See tw2de_renut_record.h.
 #include "renut_engine/gpu/tw2de_renut_record.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <atomic>
 #include <chrono>
@@ -94,7 +95,8 @@ std::atomic<uint64_t> g_commands{0}, g_chunks{0}, g_drains{0}, g_drain_wait_us{0
     g_direct_lists{0}, g_wakes{0};
 
 bool On() {
-  static const bool on = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(tw2de_renut_record_worker));
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(tw2de_renut_record_worker))); });
   return on && RecordWorkerAbOn();
 }
 

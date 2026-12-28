@@ -10,6 +10,7 @@
  */
 
 #include <vector>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <string>
 #include <chrono>
 #include <atomic>
@@ -247,7 +248,8 @@ struct GuestWaitScope {
   GuestWaitScope(XObject* first, uint32_t count, uint64_t* opt_timeout) {
     // tw2de (2026-10-25): only for ReportLongGuestWaits, which reports with log_diagnostics alone: without it the
     // stack walk and the stores were ~0.5 us of every guest wait (1,450 mutant waits a frame in the 2026-10-25 run).
-    static const bool diagnostics = REXCVAR_GET(log_diagnostics);
+    static std::atomic<int8_t> diagnostics_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool diagnostics = rex::OnceFlag(diagnostics_once_, [&] { return bool(REXCVAR_GET(log_diagnostics)); });
     if (!diagnostics)
       return;
     auto* thread = XThread::GetCurrentThread();

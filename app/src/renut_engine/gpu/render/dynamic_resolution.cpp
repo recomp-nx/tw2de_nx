@@ -3,6 +3,7 @@
  * @brief   tw2de (2026-11-07): dynamic resolution of the scene (dynamic_resolution.h).
  */
 #include "tw2de_once.h"  // tw2de (2026-12-19, from mf2_nx)
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/render/dynamic_resolution.h"
 
 #include <algorithm>
@@ -300,7 +301,8 @@ bool DrsOn() {
 }
 
 bool DrsSized() {
-  static const bool sized = REXCVAR_GET(tw2de_drs_sized) && tw2de::RenderHeight() == 720;
+  static std::atomic<int8_t> sized_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool sized = rex::OnceFlag(sized_once_, [&] { return bool(REXCVAR_GET(tw2de_drs_sized) && tw2de::RenderHeight() == 720); });
   return sized && DrsOn();  // tw2de (2026-12-02): DrsOn follows the console's mode
 }
 
@@ -422,7 +424,8 @@ void DrsFrameStartLocked() {
       REXLOG_INFO("[drs] {} -> {} lines (GPU load {:.0f}% of {:.1f} ms)", LevelLines(g.applied), LinesOfM(m),
                   g.last_avg, BudgetMs());
     // tw2de_diag_drs_dump: this frame (the first of the new level) and the next.
-    static const int dump_from = REXCVAR_GET(tw2de_diag_drs_dump);
+    static std::atomic<uint64_t> dump_from_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const int dump_from = rex::OnceValue<int>(dump_from_once_, [&] { return REXCVAR_GET(tw2de_diag_drs_dump); });
     static int seen = 0, asked = 0;
     if (dump_from > 0 && g.applied >= 0 && was && g.gameplay && ++seen >= dump_from && asked < 12) {
       ++asked;

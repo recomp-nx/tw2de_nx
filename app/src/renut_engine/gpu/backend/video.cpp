@@ -41,6 +41,7 @@
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/tw2de_renut_record.h"  // tw2de (package 28b): tw2de_renut_record_worker
 #include <rex/frame_latency.h>  // tw2de (2026-10-20): the latency probe's "input -> GPU done"
+#include "me/me_platform_compat.h"  // RexSwitchSetCurrentThreadPriorityOk
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05): the frame's pieces (tw2de_diag_vsync_timing)
 
 namespace renut::gpu {
@@ -536,49 +537,66 @@ uint64_t SteadyNs() {
                       .count());
 }
 
+// tw2de (2026-12-28): the queue without a lock. The cleaner shares a core with the game's workers: interrupted while it held the queue's mutex,
+// it held up the thread that draws (1.3 % of its time in mf2_nx). The mutex is only for sleeping now. One thread at a time
+// enqueues and waits (the renderer's: State().mutex); a job is whose who claims it.
 class RingCleaner {
 public:
   // The ranges, cleaned in order; the ticket that Wait takes for them.
   uint64_t Enqueue(std::vector<UploadRing::Range> &&ranges) {
     if (ranges.empty())
       return 0;
-    std::lock_guard lock(mutex_);
     Start();
-    for (const UploadRing::Range &r : ranges)
-      queue_.push_back({r, ++last_ticket_});
-    const uint64_t ticket = last_ticket_;
-    cv_.notify_one();
+    uint64_t ticket = queued_.load(std::memory_order_relaxed);
+    for (const UploadRing::Range &r : ranges) {
+      if (ticket - finished_ >= kJobs)
+        Wait(ticket - kJobs / 2);
+      Job &job = jobs_[++ticket % kJobs];
+      job.range = r;
+      job.state.store(kQueued, std::memory_order_release);
+      queued_.store(ticket, std::memory_order_seq_cst);
+    }
+    if (sleeping_.load(std::memory_order_seq_cst)) {
+      { std::lock_guard lock(mutex_); }
+      cv_.notify_one();
+    }
     return ticket;
   }
 
   // Every range up to 'ticket' (all of them for UINT64_MAX) is clean: those not started are cleaned here, and one the
-  // thread is cleaning is waited for. (Tickets are in order: a range up to 'ticket' is queued, being cleaned, or done.)
+  // thread is cleaning is waited for.
   void Wait(uint64_t ticket) {
-    std::unique_lock lock(mutex_);
-    if (ticket == UINT64_MAX)
-      ticket = last_ticket_;
-    for (;;) {
-      while (!queue_.empty() && queue_.front().ticket <= ticket) {
-        const Job job = queue_.front();
-        queue_.pop_front();
-        lock.unlock();
-        Clean(job.range);
+    ticket = std::min(ticket, queued_.load(std::memory_order_relaxed));
+    for (uint64_t t = finished_ + 1; t <= ticket; ++t)
+      if (Claim(jobs_[t % kJobs])) {
+        Clean(jobs_[t % kJobs].range);
+        jobs_[t % kJobs].state.store(kClean, std::memory_order_release);
         tw2de::renut_gpu::CountKickSubmit(2);
-        lock.lock();
       }
-      if (working_ == 0 || working_ > ticket)
-        return;
+    for (; finished_ < ticket; ++finished_) {
+      Job &job = jobs_[(finished_ + 1) % kJobs];
+      if (job.state.load(std::memory_order_acquire) == kClean)
+        continue;
       render_thread::WaitScope wait;
-      done_cv_.wait(lock, [&] { return working_ == 0 || working_ > ticket; });
+      std::unique_lock lock(mutex_);
+      waiting_.store(true, std::memory_order_seq_cst);
+      done_cv_.wait(lock, [&] { return job.state.load(std::memory_order_seq_cst) == kClean; });
+      waiting_.store(false, std::memory_order_relaxed);
     }
   }
 
 private:
+  static constexpr uint64_t kJobs = 256;
+  enum State : uint32_t { kClean, kQueued, kClaimed };
   struct Job {
     UploadRing::Range range;
-    uint64_t ticket;
+    std::atomic<uint32_t> state{kClean};
   };
 
+  static bool Claim(Job &job) {
+    uint32_t queued = kQueued;
+    return job.state.compare_exchange_strong(queued, kClaimed, std::memory_order_acquire, std::memory_order_relaxed);
+  }
   static void Clean(const UploadRing::Range &r) {
     const plume::RenderRange range(r.begin, r.end);
     r.buffer->unmap(0, &range);  // plume: cleans the range of a persistently mapped buffer
@@ -594,18 +612,31 @@ private:
 
   void Run() {
     tw2de::renut_gpu::OnBackgroundThreadStart("ring cleaner");
-    std::unique_lock lock(mutex_);
-    for (;;) {
-      cv_.wait(lock, [this] { return !queue_.empty(); });
-      const Job job = queue_.front();
-      queue_.pop_front();
-      working_ = job.ticket;
-      lock.unlock();
+#if REX_PLATFORM_SWITCH
+    // Above the game's workers on its core: it runs for microseconds, and a thread that waits for a range it has begun would wait for theirs.
+    RexSwitchSetCurrentThreadPriorityOk(0x2C);
+#endif
+    for (uint64_t next = 1;;) {
+      if (queued_.load(std::memory_order_seq_cst) < next) {
+        std::unique_lock lock(mutex_);
+        sleeping_.store(true, std::memory_order_seq_cst);
+        cv_.wait(lock, [&] { return queued_.load(std::memory_order_seq_cst) >= next; });
+        sleeping_.store(false, std::memory_order_relaxed);
+      }
+      // (Far behind: the jobs before have been taken over, and their places used again.)
+      const uint64_t queued = queued_.load(std::memory_order_acquire);
+      if (queued - next >= kJobs / 2)
+        next = queued - kJobs / 2 + 1;
+      Job &job = jobs_[next++ % kJobs];
+      if (!Claim(job))
+        continue;
       Clean(job.range);
+      job.state.store(kClean, std::memory_order_seq_cst);
       tw2de::renut_gpu::CountKickSubmit(1);
-      lock.lock();
-      working_ = 0;
-      done_cv_.notify_all();
+      if (waiting_.load(std::memory_order_seq_cst)) {
+        { std::lock_guard lock(mutex_); }
+        done_cv_.notify_all();
+      }
     }
   }
 
@@ -616,10 +647,12 @@ public:
   }
 
 private:
+  Job jobs_[kJobs];                  // a job's ticket % kJobs is its place
+  std::atomic<uint64_t> queued_{0};  // the last ticket
+  uint64_t finished_ = 0;            // all up to it are clean (the renderer's)
   std::mutex mutex_;
   std::condition_variable cv_, done_cv_;
-  std::deque<Job> queue_;
-  uint64_t last_ticket_ = 0, working_ = 0;  // working_: the ticket of the range being cleaned, 0 for none
+  std::atomic<bool> sleeping_{false}, waiting_{false};
   bool started_ = false;
 };
 

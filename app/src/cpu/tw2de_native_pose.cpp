@@ -4,6 +4,8 @@
 //
 // tw2de_native_pose off: the game's own functions, as before. AArch64 (the Switch) only.
 #include "tw2de_native_pose.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -17,7 +19,8 @@ REXCVAR_DEFINE_BOOL(tw2de_native_pose, true, "Game/Enhancements",
 namespace {
 // The natives never write FPCR: only where the flush mode is not switched (switch_flush_mode_fixed).
 bool On() {
-  static const bool on = REXCVAR_GET(tw2de_native_pose) && rex::ppc::g_flush_mode_fixed;
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_native_pose) && rex::ppc::g_flush_mode_fixed); });
   return on;
 }
 }  // namespace

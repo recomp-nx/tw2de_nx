@@ -2,6 +2,7 @@
  * @file    gpu/render/draw.cpp
  */
 #include "renut_engine/gpu/render/draw.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <optional>
 
@@ -362,6 +363,8 @@ REXCVAR_DEFINE_BOOL(tw2de_renut_chain_reuse_verify, false, "Game/Enhancements",
                     "Tests (tw2de_renut_chain_reuse): the key is made anyway and compared with the one taken; a "
                     "difference is logged and the made one used")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(log_native_draws, false, "Game/Logs", "tw2de: [native draw] / [native whole]: how the draws were made")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_mesh_repeat_fast, true, "Game/Renut",
                     "tw2de (2026-12-17): a draw that repeats the draw before it with another mesh (only the vertex "
                     "fetch constants, the index buffer, the stream sources, the range and float constants changed; "
@@ -369,6 +372,14 @@ REXCVAR_DEFINE_BOOL(tw2de_mesh_repeat_fast, true, "Game/Renut",
                     "between, and every memo of tw2de_renut_chain_reuse would answer as for that draw) does only "
                     "the mesh's part of the draw: its indices, its streams, its float constants, the first vertex "
                     "and the draw call. Needs tw2de_renut_chain_reuse. false: such draws go the whole way")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_native_state_verify, false, "Game/Diagnostics",
+                    "Diagnostic: every draw goes the whole way, and what it made is compared with the state object of its name "
+                    "(render/native_state.inl): the [native object] lines. Slower")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_native_draw_check, false, "Game/Diagnostics",
+                    "Diagnostic: a native draw's texture words, float registers and shared constants against what the state "
+                    "the game set gives (render/native_state.inl): the [native check] lines. Slower")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_mesh_repeat_verify, false, "Game/Renut",
                     "Tests (tw2de_mesh_repeat_fast): the draws it would take go the whole way instead, and what the "
@@ -428,6 +439,7 @@ uint32_t RenderHeight();  // cpu/tw2de_render_resolution.cpp
 }
 
 namespace renut::gpu {
+extern uint64_t g_layout_changes;  // surfaces.cpp (tw2de, 2026-12-26)
 
 ChainHint g_chain_hint;  // tw2de (2026-10-20, from sa2-nx): draw.h
 uint64_t g_chain_seq_counter = 1;  // tw2de (2026-10-20): NextChainSeq (draw.h); the first hint is 2
@@ -437,7 +449,8 @@ uint64_t NextChainSeq() { return ++g_chain_seq_counter; }
 // only with tw2de_diag_burst_log: the 2026-10-27/28 load-hitch work is done, and they were dozens of lines an area load.
 // Warnings of a wrong result (a kept window that differs, NO MEMORY) are logged either way.
 inline bool BurstLogOn() {
-  static const bool on = REXCVAR_GET(tw2de_diag_burst_log);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_burst_log)); });
   return on;
 }
 #define TW2DE_BURST_LOG(log, ...)                                                                                     \
@@ -624,6 +637,15 @@ public:
   u32 VertexFetchWord(u32 index, u32 word) const {
     return U32(u32(offsetof(d3d::Device, m_Constants)) + index * 8 + word * 4);
   }
+  // What is bound.
+  u32 Texture(u32 slot) const { return U32(d3d::kDeviceOffsetTextures + slot * 4); }
+  u32 Indices() const { return U32(d3d::kDeviceOffsetIndexBuffer); }
+  u32 VertexShader() const { return U32(d3d::kDeviceOffsetVertexShader); }
+  u32 PixelShader() const { return U32(d3d::kDeviceOffsetPixelShader); }
+  u32 Declaration() const { return U32(d3d::kDeviceOffsetVertexDeclaration); }
+  u32 Target(u32 i) const {  // 4: the depth surface
+    return U32(i < 4 ? d3d::kDeviceOffsetRenderTargets + i * 4 : d3d::kDeviceOffsetDepthStencil);
+  }
 
 private:
   const u8 *bytes_;
@@ -645,6 +667,10 @@ struct ConstantUpload {
   // tw2de (2026-10-19, tw2de_deko3d_push_constants): the registers of the pushed uniform buffer that hold
   // 'literals''s literal values (cleared where a group update overwrites one).
   u32 literal_regs[8] = {};
+  // tw2de (2026-12-27): the shader (its floatConstants) PushFloatConstants left with every register it reads held, and its groups: held
+  // still while 'replay' is the same and none of them is dirty.
+  const u32 *held_used = nullptr;
+  uint64_t held_groups = 0;
 };
 
 // State bound on the current command list, reset whenever a new one begins.
@@ -1268,6 +1294,7 @@ IntervalHash g_interval_hashes[4096];
 // byte's page only, so an unaligned store that runs into the next page leaves that page's cards clean: a page also
 // counts as written when the page before it was.
 uint32_t g_page_serial[0x20000];
+uint32_t g_block_serial[0x20000 / 64];  // tw2de (2026-12-27): the newest of 64 pages' (NotePageWritten)
 // tw2de (2026-10-27): the interval of each page's last write by the game or a host writer (the cards' zeroes, as
 // g_page_serial), without the renderer's own memexport copies (WrotePagesLocked): a memexport window's page the game
 // did not write since the window's seed takes the GPU's result whole, no comparing (CompleteMemExportsLocked).
@@ -1359,6 +1386,7 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
       __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
       g_page_serial[page] = serial;
+      g_block_serial[page / 64] = serial;
       g_game_serial[page] = serial;  // tw2de (2026-10-27)
       g_game_zc_serial[page] = g_zc_serial;  // tw2de (2026-10-30)
       ++g_game_writes[page];
@@ -1386,6 +1414,7 @@ u32 HarvestPageLocked(u32 page) {
     __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
     __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
     g_page_serial[page] = u32(g_flush_serial);
+    g_block_serial[page / 64] = u32(g_flush_serial);
     g_game_serial[page] = u32(g_flush_serial);
     g_game_zc_serial[page] = g_zc_serial;  // tw2de (2026-10-30)
     ++g_game_writes[page];
@@ -1414,6 +1443,21 @@ void HarvestPagesLocked(u32 first, u32 last) {
   for (; page <= last && ((page & 7) != 0 || page == 0); ++page)
     HarvestPageLocked(page);
   for (; page + 7 <= last; page += 8) {
+#if defined(__aarch64__)
+    // tw2de (2026-12-27): 64 pages at a time while they are all clean (above the 0x7F000000 view's 4096).
+    if (page >= 0x1000u) {
+      const auto all_ones = [](const u8 *at) {
+        __builtin_prefetch(at + 512);
+        const uint8x16x4_t v = vld1q_u8_x4(at);
+        return vandq_u8(vandq_u8(v.val[0], v.val[1]), vandq_u8(v.val[2], v.val[3]));
+      };
+      while (page + 63 <= last && vminvq_u8(vandq_u8(vandq_u8(all_ones(cards + 0xA0000u + page), all_ones(cards + 0xC0000u + page)),
+                                                     all_ones(cards + 0xE0000u + page - 1))) != 0)
+        page += 64;
+      if (page + 7 > last)
+        break;
+    }
+#endif
     uint64_t a, c, e, f = kClean;
     std::memcpy(&a, cards + 0xA0000u + page, 8);
     std::memcpy(&c, cards + 0xC0000u + page, 8);
@@ -1438,6 +1482,7 @@ void WrotePagesLocked(u32 base, u32 size) {
   for (u32 page = first; page <= last; ++page) {
     HarvestPageLocked(page);
     g_page_serial[page] = u32(g_flush_serial);
+    g_block_serial[page / 64] = u32(g_flush_serial);
   }
 }
 
@@ -1715,6 +1760,12 @@ void EdramCarryLocked(const Targets &t);
 // TW2 (2026-11-12): the half-size depth its shader 7BF017D4962F5915 writes as colour into a depth target's EDRAM.
 void HalfDepthNoteLocked(const ShaderRecord *ps, const Targets &t, const PipelineKey &key);
 bool HalfDepthSkipLocked(const Targets &t);  // TW2 (2026-11-13, tw2de_half_depth_skip_copy)
+struct FloatConstants;  // TW2 (2026-12-28): small_draws.inl
+bool SmallDrawVs(uint64_t hash);
+int SmallDrawStartLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides, const FloatConstants &constants, const VertexDeclarationRecord &declaration, uint64_t ps, Targets &t);
+void SmallDrawEndLocked(HostSurface *surface, u32 covered, bool dead);
+bool SmallDrawsActive();
+void SmallDrawFrameLocked();
 void EdramNoteDrawnLocked(HostSurface *c);
 void EdramNoteClearLocked(HostSurface *c);
 
@@ -2007,7 +2058,8 @@ bool EarlyFsrOn() {
 // tw2de (2026-11-10, tw2de_early_upscale): without FSR 3.1, a scene smaller than the output is upscaled at the
 // same point (Lanczos-2, render/early_upscale.cpp): the UI then drawn at the output's size, not scaled up with the scene.
 bool EarlyUpscaleOn() {
-  static const bool on = REXCVAR_GET(tw2de_early_upscale) && IsDeko3D();
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_early_upscale) && IsDeko3D()); });
   // A 1280x720 scene: at a 1920x1080 output (to 1.5x; FF XIII's picture-copy promotion, kSceneCopyPs, has no
   // counterpart in FF XIII-2), or with dynamic resolution at a 1280x720 output (its drawn part to the full size).
   const u32 rh = tw2de::RenderHeight();
@@ -2201,6 +2253,11 @@ bool BindMotionTargetsLocked(const Targets &t) {
 }
 
 bool BindTargets(const Targets &t) {
+  if (SmallDrawsActive()) [[unlikely]] {  // TW2 (2026-12-28, small_draws.inl): the targets themselves again
+    for (uint32_t i = 0; i < t.color_count; ++i)
+      SmallDrawEndLocked(t.colors[i], 0, false);
+    SmallDrawEndLocked(t.depth, 0, false);
+  }
   // TW2 (2026-11-14, tw2de_depth_handover_readonly): a draw that cannot change the depth leaves the hand-over as it
   // is: the image is bound read-only for depth (its stencil may be written: the destination samples the depth).
   const bool depth_shared = g_draw_depth_readonly && t.depth && t.depth->handed;
@@ -2259,8 +2316,10 @@ bool BindTargets(const Targets &t) {
     plume::RenderFramebuffer *framebuffer = nullptr;
   };
   static FramebufferReuse last;
-  static const bool fb_reuse = REXCVAR_GET(tw2de_renut_chain_reuse);
-  static const bool fb_verify = fb_reuse && REXCVAR_GET(tw2de_renut_chain_reuse_verify);
+  static std::atomic<int8_t> fb_reuse_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool fb_reuse = rex::OnceFlag(fb_reuse_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_chain_reuse)); });
+  static std::atomic<int8_t> fb_verify_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool fb_verify = rex::OnceFlag(fb_verify_once_, [&] { return bool(fb_reuse && REXCVAR_GET(tw2de_renut_chain_reuse_verify)); });
   const uint64_t surface_epoch = SurfaceEpochLocked(), framebuffer_epoch = FramebufferEpochLocked();
   bool same = fb_reuse && last.framebuffer && last.count == t.color_count && last.depth == t.depth &&
               last.surface_epoch == surface_epoch && last.framebuffer_epoch == framebuffer_epoch;
@@ -2905,9 +2964,12 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     for (u32 word = 0; unsure && word < 8; ++word)
       last.valid[word] &= ~kGroupByteRegisters[u32(unsure >> (56 - word * 8)) & 0xFFu] | used[word];
     last.replay = constants.replay;
+    last.held_used = used;
+    last.held_groups = summary.groups;
     *constants.dirty = 0;
   } else {
     last.replay = 0;
+    last.held_used = nullptr;
   }
   tw2de::renut_gpu::CountPushedConstants(pushed_bytes, 0);
   if (tw2de::renut_gpu::PushConstantsVerifyOn()) {
@@ -2937,13 +2999,22 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
   }
 }
 
+// tw2de (2026-12-27): PushFloatConstants would push nothing: the last draw it looked at had this shader, and nothing was written over since.
+// What is dirty but not the shader's stays dirty, for the next draw it looks at.
+inline bool FloatsHeld(const ConstantUpload &last, const u32 *used, const ShaderCacheEntry *entry, uint64_t replay, const uint64_t *dirty) {
+  return last.held_used == used && replay && last.replay == replay && !(*dirty & last.held_groups) &&
+         (!entry || !entry->literalCount || last.literals == entry) && !tw2de::renut_gpu::PushConstantsVerifyOn();
+}
+
 // SharedConstants: the lines that differ from what the buffer holds.
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_inline_line_compare): whether a line of the shared constants differs from the held
 // one: a whole 64-byte line as fixed-size loads the compiler keeps inline (a memcmp call per line before: 21 calls a
 // draw, the render thread's memcmp of the first console profile); the 16-byte tail by memcmp.
 inline bool SharedLineDiffers(const u8 *a, const u8 *b, u32 n) {
-  static const bool inline_on = REXCVAR_GET(tw2de_renut_inline_line_compare);
-  static const bool neon = REXCVAR_GET(tw2de_renut_neon_compare);  // tw2de (2026-10-20, from sa2-nx): sa2_line_compare.h
+  static std::atomic<int8_t> inline_on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool inline_on = rex::OnceFlag(inline_on_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_inline_line_compare)); });
+  static std::atomic<int8_t> neon_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool neon = rex::OnceFlag(neon_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_neon_compare)); });  // tw2de (2026-10-20, from sa2-nx): sa2_line_compare.h
   if (n != 64 || !inline_on)
     return std::memcmp(a, b, n) != 0;
   return tw2de::renut_gpu::Line64Differs(a, b, neon);
@@ -3032,13 +3103,20 @@ inline u32 SamplerWord(u32 slot) { return IsDeko3D() ? slot << 20 : slot; }
 // index and sampler words), keyed by the texture address, the device's fetch constant and the guest header's words,
 // valid for the frame (the first bind of a frame runs the content check) while g_texture_epoch is unchanged. A hit does
 // the bind's transitions and counters again.
-struct TextureSlotMemo {
+struct alignas(64) TextureSlotMemo {
+  uint64_t frame = 0;
+  uint64_t epoch = 0;
+  uint64_t serial = 0;  // tw2de (2026-12-27, native_state.inl): another one whenever anything but the frame and the epochs changes
+  uint64_t key = 0;  // what it is of: the texture and its fetch constant as sampled
+  uint64_t objects = 0;  // tw2de (2026-12-27): a plain texture's (plain_epoch): g_texture_objects it was last found right with; 0: not one
+  bool effects = false;  // the bind has to be done again at every use (fx): not a texture of the CPU's, read since its upload
   u32 va = 0;
   u32 device[6] = {};
   u32 header[6] = {};
-  uint64_t frame = 0;
-  uint64_t epoch = 0;
   uint64_t depth_epoch = 0;  // tw2de (2026-10-19, render-thread proposal 3): for binds through depth words
+  u8 not_plain = 0;  // tw2de (2026-12-27): why it is no plain texture (1 a target's or a resolve's, 2 no hash, 3 linear, 4 exports, 5 over a resolve)
+  uint64_t texture_serial = 0;  // tw2de (2026-12-27): HostTexture::serial of its host texture
+  uint64_t plain_epoch = 0;  // tw2de (2026-12-27): g_plain_epoch it was made in; 0: not a plain texture (RenewPlain)
   u32 dim = 0;
   u32 index = 0;
   u32 sampler = 0;
@@ -3046,8 +3124,10 @@ struct TextureSlotMemo {
 };
 // tw2de (2026-10-19, render-thread proposal 3): by texture (its header address and the fetch constant's first
 // words), not by fetch slot: a texture bound earlier in the frame, through any slot, is a hit.
-constexpr uint32_t kTextureMemoEntries = 512;
+constexpr uint32_t kTextureMemoEntries = 4096;  // tw2de (2026-12-27): 512 (the drive: textures of one frame shared entries)
+static_assert(offsetof(TextureSlotMemo, device) == offsetof(TextureSlotMemo, va) + 4);  // (key: over both)
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
+uint64_t g_texture_memo_serial = 0;
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
 // memo entry's on a hit, the bind's otherwise) and 'all_memo' whether every bound slot went through the memo (a
@@ -3057,6 +3137,243 @@ TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 // pixel at 1280x720) are magnified linearly instead: point sampling at 1.5x repeated every other texel (blocky,
 // 2026-11-07 on a TV). FillTextures puts it in the fetch's words (the memo and the sampler key on them).
 bool g_mag_linear = false;
+// One slot of FillTextures (below): its words into sc, its effects into slot_fx. The memo entry that holds them, null without one
+// (no texture set).
+bool AnyPendingExports();
+// A texture made from guest memory (no resolve's, no composite, tiled: its content is checked by hash) at its first use in a frame, or
+// after g_texture_epoch moved for others: still the same binding when nothing was made or dropped, its header is as it was and the game wrote
+// none of its pages. The pages' store cards are all taken once a frame (512 KB of bytes that are nearly all set, eight at a time);
+// a texture then looks at one number for each 256 KB of it. A write after that is seen in the next frame.
+struct PlainStats {
+  uint64_t renewed = 0, header = 0, written = 0, epoch = 0, other = 0, not_plain[8] = {};
+};
+PlainStats g_plain_stats;
+bool PlainPagesClean(u32 first, u32 bytes, uint64_t proven) {
+  const u32 last = std::min<u32>(first + (bytes - 1) / 4096, 0x1FFFFu);
+  for (u32 page = first - (first != 0); page <= last;) {
+    const u32 end = std::min(last, page | 63u);
+    if (g_block_serial[page / 64] >= u32(proven))
+      for (u32 p = page; p <= end; ++p)
+        if (g_page_serial[p] >= u32(proven))
+          return false;
+    page = end + 1;
+  }
+  return true;
+}
+// Once a frame: every store card taken, and every listed texture looked at (PlainListed).
+struct PlainSweepStats {
+  uint64_t frames = 0, textures = 0, changed = 0, whole = 0, part = 0, same = 0;
+};
+PlainSweepStats g_plain_sweep_stats;
+void PlainSweepLocked(uint64_t frame) {
+  static uint64_t swept = ~uint64_t(0);
+  if (swept == frame) [[likely]]
+    return;
+  swept = frame;
+  HarvestPagesLocked(0, 0x1FFFFu);
+  std::vector<HostTexture *> &list = g_plain_textures;
+  ++g_plain_sweep_stats.frames, g_plain_sweep_stats.textures += list.size();
+  for (size_t i = 0; i < list.size();) {
+    if (i + 6 < list.size()) {
+      __builtin_prefetch(list[i + 6]);
+      __builtin_prefetch(&list[i + 6]->sample_pages);
+      __builtin_prefetch(&list[i + 6]->used_frame);
+    }
+    HostTexture &t = *list[i];
+    if (frame - t.used_frame > 64) {
+      t.plain.Drop(false);  // no state looked at it lately (kStateTextureFrames)
+      continue;
+    }
+    const auto *header = GuestPtr<const d3d::BaseTexture>(t.plain.va);
+    bool same = header && std::memcmp(t.plain.header, &header->Format, sizeof(t.plain.header)) == 0 && !t.gpu_written && t.uploaded;
+    for (u32 k = 0; same && k < 2; ++k)
+      same = !t.sample_pages[k] || !t.sample_sizes[k] || PlainPagesClean(t.sample_pages[k], t.sample_sizes[k], t.hash_interval);
+    if (!same) {
+      ++g_plain_sweep_stats.changed;
+      t.plain.Drop(true);
+      continue;
+    }
+    t.hash_interval = g_flush_serial;
+    t.checked_frame = frame;
+    ++i;
+  }
+}
+void PlainListLocked(const TextureSlotMemo &m) {
+  HostTexture *const t = m.objects ? m.fx.transition[0] : nullptr;
+  if (!t || t->plain.at)
+    return;
+  t->plain.va = m.va;
+  std::memcpy(t->plain.header, m.header, sizeof(m.header));
+  g_plain_textures.push_back(t);
+  t->plain.at = u32(g_plain_textures.size());
+}
+
+// The entry's words are right as they are: found so in this frame, and nothing moved since that can change them.
+inline bool MemoHolds(const TextureSlotMemo &m, uint64_t frame) {
+  return m.frame == frame && (m.epoch == g_texture_epoch || m.objects == g_texture_objects);
+}
+bool RenewPlain(TextureSlotMemo &m) {
+  if (!m.plain_epoch || !tw2de::renut_gpu::StoreCardsOn()) {
+    ++g_plain_stats.not_plain[m.not_plain & 7];
+    return false;
+  }
+  if (m.plain_epoch != g_plain_epoch) {
+    ++g_plain_stats.epoch;
+    return false;
+  }
+  const uint64_t frame = TextureFrameLocked();
+  HostTexture *const texture = TextureAtLocked(m.va);
+  if (!texture || texture != m.fx.transition[0] || texture->serial != m.texture_serial || texture->gpu_written || !texture->uploaded) {
+    ++g_plain_stats.other;
+    return false;
+  }
+  if (m.frame != frame) {
+    const auto *header = GuestPtr<const d3d::BaseTexture>(m.va);
+    if (!header || std::memcmp(m.header, &header->Format, sizeof(m.header)) != 0) {
+      ++g_plain_stats.header;
+      return false;
+    }
+    PlainSweepLocked(frame);
+    HostTexture &t = *texture;
+    if (t.checked_frame != frame) {
+      for (u32 i = 0; i < 2; ++i)
+        if (t.sample_pages[i] && t.sample_sizes[i] && !PlainPagesClean(t.sample_pages[i], t.sample_sizes[i], t.hash_interval)) {
+          ++g_plain_stats.written;
+          return false;
+        }
+      t.hash_interval = g_flush_serial;
+      t.checked_frame = frame;
+    }
+    t.used_frame = frame;
+    m.frame = frame;
+  }
+  m.epoch = g_texture_epoch;
+  m.objects = g_texture_objects;
+  ++g_plain_stats.renewed;
+  return true;
+}
+
+TextureSlotMemo *FillTextureSlot(const GuestDevice &device, u32 r, SharedConstants &sc, BindEffects *slot_fx, bool *all_memo,
+                                 const FetchFilterOverrides *filters) {
+  const d3d::Device &dev = device.dev();
+  TextureFetch fetch = DeviceTextureFetch(dev, r);
+  // TW2 (2026-11-14, tw2de_lookahead; with log_diagnostics): the draw's tag names every page its shaders fetch.
+  static std::atomic<int8_t> la_check_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool la_check = rex::OnceFlag(la_check_once_, [&] { return bool(REXCVAR_GET(log_diagnostics)); });
+  if (la_check)
+    LookAheadCheckFetchLocked(fetch.BasePage());
+  // tw2de (2026-10-31): the filters the shaders' fetches of this constant give (fetch_filters.h). In the fetch's
+  // words, so the memo below and the sampler's own (SamplerSlotLocked) key on them.
+  if (filters && ((filters->slots >> r) & 1u)) {
+    const u32 word3 = filters->Apply(r, fetch.dword[3]);
+    if (word3 != fetch.dword[3]) {
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+        if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("[filters] fetch constant {}: filters mag {} min {} mip {} aniso {} -> the shader's mag {} min {} "
+                  "mip {} aniso {}", r, (fetch.dword[3] >> 19) & 3, (fetch.dword[3] >> 21) & 3,
+                  (fetch.dword[3] >> 23) & 3, (fetch.dword[3] >> 25) & 7, (word3 >> 19) & 3, (word3 >> 21) & 3,
+                  (word3 >> 23) & 3, (word3 >> 25) & 7);
+      fetch.dword[3] = word3;
+    }
+  }
+  if (g_mag_linear && ((fetch.dword[3] >> 19) & 3u) == 0u)  // mag filter point -> linear
+    fetch.dword[3] = (fetch.dword[3] & ~(3u << 19)) | (1u << 19);
+  const u32 texture_va = device.Texture(r);
+  const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
+  // tw2de (2026-12-27): by the sampler's words too: one texture with two samplers had one entry, each use throwing the other out (0.45 of
+  // 0.7 lookups a draw).
+  const u32 sampler_hash = ((fetch.dword[3] * 0xC2B2AE35u) ^ fetch.dword[4]) * 0x27D4EB2Fu ^ fetch.dword[5];
+  TextureSlotMemo &m = g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1] ^
+                                             (sampler_hash ^ sampler_hash >> 15)) * 0x9E3779B1u) >> 20];
+  const bool memo = tw2de::renut_gpu::CpuMemosOn() && header;
+  if (all_memo && !memo)
+    *all_memo = false;
+  if (memo && m.va == texture_va && ((m.frame == TextureFrameLocked() && m.epoch == g_texture_epoch) ||
+                                     (std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 && RenewPlain(m))) &&
+      (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
+      std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 &&
+      std::memcmp(m.header, &header->Format, sizeof(m.header)) == 0 &&
+      !(m.fx.handover_surface && g_handover_targets && g_handover_targets->depth == m.fx.handover_surface &&
+        !g_draw_depth_readonly)) {
+    for (HostTexture *t : m.fx.transition)
+      if (t)
+        TransitionTextureLocked(t, plume::RenderTextureLayout::SHADER_READ);
+    // tw2de (2026-10-19, tw2de_deko3d_depth_handover): the target image it was sampled through.
+    if (m.fx.handover_surface)
+      TransitionSurfaceLocked(m.fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
+    if (m.fx.handover_image)
+      TransitionDepthImageLocked(*m.fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
+    if (m.fx.float_sampled)
+      tw2de::renut_gpu::CountDepthFloatSampled();
+    if (m.fx.words_viewed)
+      tw2de::renut_gpu::CountDepthWords(true);
+    sc.texture_indices[m.dim][r] = m.index;
+    sc.sampler_indices[r] = m.sampler;
+    if (slot_fx)
+      slot_fx[r] = m.fx;
+    return &m;
+  }
+  BindEffects fx;
+  const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
+  if (slot_fx)
+    slot_fx[r] = fx;
+  const uint32_t dim = binding.dimension == TextureDimension::Tex3D  ? 1
+                       : binding.dimension == TextureDimension::Cube ? 2
+                                                                     : 0;
+  // Stacked textures go through the 3D fetches, flagged (tfetchStacked in
+  // shader_common.h), with the fetch constant's filter between layers and
+  // its Z address mode.
+  u32 index = binding.slot | (binding.scale.code & 7u) << kResolutionScaleShift;  // tw2de (2026-11-08): 3 bits
+  if (binding.scale.drs)
+    index |= std::min(binding.drs_code, kDrsCodeMax) << kDrsCodeShift;  // tw2de (2026-11-07, dynamic resolution)
+  // TW2 (2026-11-12): the exponent adjust for the 2D fetches (renutExpScale), clamped to -8..7.
+  if (const int adjust = fetch.ExpAdjust(); adjust && dim == 0 && REXCVAR_GET(tw2de_exp_adjust))
+    index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
+  if (binding.stacked) {
+    index |= kStackedTextureBit | ((binding.layers - 1u) & 63u) << kStackedLayersShift;
+    if (fetch.VolumeMagFilter() != TextureFilter::Point ||
+        fetch.VolumeMinFilter() != TextureFilter::Point) {
+      index |= kStackedLayerLinearBit;
+    }
+    if (fetch.Address(2) == TextureAddress::Wrap)
+      index |= kStackedLayerWrapBit;
+  }
+  sc.texture_indices[dim][r] = index;
+  sc.sampler_indices[r] = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
+  if (memo) {
+    if (m.va != texture_va || std::memcmp(m.device, fetch.dword, sizeof(m.device)) != 0 ||
+        std::memcmp(m.header, &header->Format, sizeof(m.header)) != 0 || m.dim != dim || m.index != index ||
+        m.sampler != sc.sampler_indices[r] || m.fx.transition[0] != fx.transition[0] ||
+        m.fx.transition[1] != fx.transition[1] || m.fx.handover_surface != fx.handover_surface ||
+        m.fx.handover_image != fx.handover_image || m.fx.float_sampled != fx.float_sampled ||
+        m.fx.words_viewed != fx.words_viewed || m.fx.depth_source != fx.depth_source)
+      m.serial = ++g_texture_memo_serial;
+    m.va = texture_va;
+    std::memcpy(m.device, fetch.dword, sizeof(m.device));
+    m.key = XXH3_64bits(&m.va, sizeof(m.va) + sizeof(m.device)) | 1u;
+    std::memcpy(m.header, &header->Format, sizeof(m.header));
+    m.frame = TextureFrameLocked();
+    m.epoch = g_texture_epoch;  // after the bind (its own bumps)
+    m.effects = !fx.transition[0] || fx.transition[0]->gpu_written || fx.transition[0]->render_target || fx.transition[0]->words ||
+                fx.transition[1] || fx.handover_surface || fx.handover_image || fx.float_sampled || fx.words_viewed || fx.depth_source;
+    m.depth_epoch = g_depth_epoch;
+    m.texture_serial = fx.transition[0] ? fx.transition[0]->serial : 0;
+    {
+      const HostTexture *t = fx.transition[0];
+      m.not_plain = m.effects || fx.depth_source || !t ? 1 : t->hash_interval == UINT64_MAX || !t->uploaded || !t->content_hash ? 2
+                    : !t->sample_pages[0] || !fetch.Tiled() ? 3 : AnyPendingExports() ? 4
+                    : ResolveInRangeLocked(t->sample_pages[0], t->sample_sizes[0]) ||
+                          (t->sample_pages[1] && ResolveInRangeLocked(t->sample_pages[1], t->sample_sizes[1])) ? 5 : 0;
+      m.plain_epoch = m.not_plain ? 0 : g_plain_epoch;
+      m.objects = m.not_plain ? 0 : g_texture_objects;
+    }
+    m.dim = dim;
+    m.index = index;
+    m.sampler = sc.sampler_indices[r];
+    m.fx = fx;
+  }
+  return memo ? &m : nullptr;
+}
 
 void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr, const FetchFilterOverrides *filters = nullptr) {
@@ -3078,7 +3395,8 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     }
     return w;
   }();
-  static const bool defaults_copy = REXCVAR_GET(tw2de_renut_texture_defaults_copy);
+  static std::atomic<int8_t> defaults_copy_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool defaults_copy = rex::OnceFlag(defaults_copy_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_texture_defaults_copy)); });
   if (defaults_copy) {
     std::memcpy(sc.texture_indices, kDefaults.indices, sizeof(sc.texture_indices));
     std::memcpy(sc.sampler_indices, kDefaults.samplers, sizeof(sc.sampler_indices));
@@ -3090,102 +3408,8 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       sc.sampler_indices[r] = SamplerWord(kLinearClampSamplerSlot);
     }
   }
-  const d3d::Device &dev = device.dev();
-  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
-    if (!(fetch_mask & (1u << r)))
-      continue;
-    TextureFetch fetch = DeviceTextureFetch(dev, r);
-    // TW2 (2026-11-14, tw2de_lookahead; with log_diagnostics): the draw's tag names every page its shaders fetch.
-    static const bool la_check = REXCVAR_GET(log_diagnostics);
-    if (la_check)
-      LookAheadCheckFetchLocked(fetch.BasePage());
-    // tw2de (2026-10-31): the filters the shaders' fetches of this constant give (fetch_filters.h). In the fetch's
-    // words, so the memo below and the sampler's own (SamplerSlotLocked) key on them.
-    if (filters && ((filters->slots >> r) & 1u)) {
-      const u32 word3 = filters->Apply(r, fetch.dword[3]);
-      if (word3 != fetch.dword[3]) {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
-          if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("[filters] fetch constant {}: filters mag {} min {} mip {} aniso {} -> the shader's mag {} min {} "
-                    "mip {} aniso {}", r, (fetch.dword[3] >> 19) & 3, (fetch.dword[3] >> 21) & 3,
-                    (fetch.dword[3] >> 23) & 3, (fetch.dword[3] >> 25) & 7, (word3 >> 19) & 3, (word3 >> 21) & 3,
-                    (word3 >> 23) & 3, (word3 >> 25) & 7);
-        fetch.dword[3] = word3;
-      }
-    }
-    if (g_mag_linear && ((fetch.dword[3] >> 19) & 3u) == 0u)  // mag filter point -> linear
-      fetch.dword[3] = (fetch.dword[3] & ~(3u << 19)) | (1u << 19);
-    const u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
-    const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
-    TextureSlotMemo &m =
-        g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 23];
-    const bool memo = tw2de::renut_gpu::CpuMemosOn() && header;
-    if (all_memo && !memo)
-      *all_memo = false;
-    if (memo && m.frame == TextureFrameLocked() && m.epoch == g_texture_epoch && m.va == texture_va &&
-        (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
-        std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 &&
-        std::memcmp(m.header, &header->Format, sizeof(m.header)) == 0 &&
-        !(m.fx.handover_surface && g_handover_targets && g_handover_targets->depth == m.fx.handover_surface &&
-          !g_draw_depth_readonly)) {
-      for (HostTexture *t : m.fx.transition)
-        if (t)
-          TransitionTextureLocked(t, plume::RenderTextureLayout::SHADER_READ);
-      // tw2de (2026-10-19, tw2de_deko3d_depth_handover): the target image it was sampled through.
-      if (m.fx.handover_surface)
-        TransitionSurfaceLocked(m.fx.handover_surface, plume::RenderTextureLayout::SHADER_READ);
-      if (m.fx.handover_image)
-        TransitionDepthImageLocked(*m.fx.handover_image, plume::RenderTextureLayout::SHADER_READ);
-      if (m.fx.float_sampled)
-        tw2de::renut_gpu::CountDepthFloatSampled();
-      if (m.fx.words_viewed)
-        tw2de::renut_gpu::CountDepthWords(true);
-      sc.texture_indices[m.dim][r] = m.index;
-      sc.sampler_indices[r] = m.sampler;
-      if (slot_fx)
-        slot_fx[r] = m.fx;
-      continue;
-    }
-    BindEffects fx;
-    const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
-    if (slot_fx)
-      slot_fx[r] = fx;
-    const uint32_t dim = binding.dimension == TextureDimension::Tex3D  ? 1
-                         : binding.dimension == TextureDimension::Cube ? 2
-                                                                       : 0;
-    // Stacked textures go through the 3D fetches, flagged (tfetchStacked in
-    // shader_common.h), with the fetch constant's filter between layers and
-    // its Z address mode.
-    u32 index = binding.slot | (binding.scale.code & 7u) << kResolutionScaleShift;  // tw2de (2026-11-08): 3 bits
-    if (binding.scale.drs)
-      index |= std::min(binding.drs_code, kDrsCodeMax) << kDrsCodeShift;  // tw2de (2026-11-07, dynamic resolution)
-    // TW2 (2026-11-12): the exponent adjust for the 2D fetches (renutExpScale), clamped to -8..7.
-    if (const int adjust = fetch.ExpAdjust(); adjust && dim == 0 && REXCVAR_GET(tw2de_exp_adjust))
-      index |= (u32(std::clamp(adjust, -8, 7)) & 15u) << kExpAdjustShift;
-    if (binding.stacked) {
-      index |= kStackedTextureBit;
-      if (fetch.VolumeMagFilter() != TextureFilter::Point ||
-          fetch.VolumeMinFilter() != TextureFilter::Point) {
-        index |= kStackedLayerLinearBit;
-      }
-      if (fetch.Address(2) == TextureAddress::Wrap)
-        index |= kStackedLayerWrapBit;
-    }
-    sc.texture_indices[dim][r] = index;
-    sc.sampler_indices[r] = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
-    if (memo) {
-      m.va = texture_va;
-      std::memcpy(m.device, fetch.dword, sizeof(m.device));
-      std::memcpy(m.header, &header->Format, sizeof(m.header));
-      m.frame = TextureFrameLocked();
-      m.epoch = g_texture_epoch;  // after the bind (its own bumps)
-      m.depth_epoch = g_depth_epoch;
-      m.dim = dim;
-      m.index = index;
-      m.sampler = sc.sampler_indices[r];
-      m.fx = fx;
-    }
-  }
+  for (u32 left = fetch_mask & ((1u << d3d::kTextureFetchSlots) - 1u); left; left &= left - 1)
+    FillTextureSlot(device, u32(std::countr_zero(left)), sc, slot_fx, all_memo, filters);
 }
 
 // ---------------------------------------------------------------------------
@@ -3288,6 +3512,14 @@ struct CachedIndices {
 using IndexCache = std::unordered_map<IndexKey, CachedIndices, IndexKeyHash>;
 IndexCache g_index_cache;
 EntryMemo<IndexCache, IndexKeyHash, 11> g_index_memo;  // tw2de: 2,048 slots of a key each (proposal 9)
+// tw2de (2026-12-27, native_state.inl's PreparedMesh): the copies the draw being made took its indices and stream 0 from (null: none).
+struct MeshNote {
+  CachedIndices *indices = nullptr;
+  CachedStream *stream = nullptr;
+  const u8 *index_src = nullptr, *guest = nullptr;
+  size_t index_bytes = 0, stream_bytes = 0;
+};
+MeshNote g_mesh_note;
 
 uint64_t HashIndices(const IndexKey &key) {
   return tw2de::renut_gpu::ContentHash64(key.src, size_t(key.count) * (key.is32 ? 4 : 2));  // tw2de
@@ -3336,6 +3568,9 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
     c.checked_frame = g_stream_cache_frame;
     g_index_verifier.Submit(key, c.hash);
   }
+  g_mesh_note.indices = &c;
+  g_mesh_note.index_src = key.src;
+  g_mesh_note.index_bytes = size_t(key.count) * (key.is32 ? 4 : 2);
   g.first_vertex = u32(int64_t(call.base_vertex) + c.lo);
   g.vertex_range = c.max_index + 1;
   g.indexed = true;
@@ -3782,7 +4017,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   g_bound_streams_hash = 1469598103934665603ull;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
   // before, 1.3 % of the render thread in the second console run).
-  static const bool stream_mask = REXCVAR_GET(tw2de_renut_stream_mask);
+  static std::atomic<int8_t> stream_mask_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool stream_mask = rex::OnceFlag(stream_mask_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_stream_mask)); });
   for (u32 left = stream_mask ? layout.used_mask : (1u << kMaxVertexStreams) - 1u; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
@@ -3822,8 +4058,9 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool queued = fills && !(stream == 0 && call.up_vertices);
     const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian};
     // tw2de (2026-10-20, from sa2-nx, tw2de_renut_lean_diagnostics): the dump's check once, not a call per stream.
-    static const bool stream_dump = !REXCVAR_GET(tw2de_renut_lean_diagnostics) ||
-                                    !REXCVAR_GET(tw2de_renut_diag_stream_dump_vs).empty();
+    static std::atomic<int8_t> stream_dump_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool stream_dump = rex::OnceFlag(stream_dump_once_, [&] { return !REXCVAR_GET(tw2de_renut_lean_diagnostics) ||
+                                    !REXCVAR_GET(tw2de_renut_diag_stream_dump_vs).empty(); });
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     CachedStream *cached = nullptr;
     if (queued && src.stride) {
@@ -3857,6 +4094,11 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       if (cached->copy) {
         if (dumped)
           RGPU_INFO("[streamdump] stream {}: bound the cached copy ({} bytes)", stream, cached->bytes);
+        if (stream == 0) {
+          g_mesh_note.stream = cached;
+          g_mesh_note.guest = key.guest;
+          g_mesh_note.stream_bytes = size_t(key.count) * key.stride;
+        }
         const plume::RenderVertexBufferView view(cached->copy.Ref(), cached->bytes);
         const plume::RenderInputSlot slot(
             stream, hs.host_stride,
@@ -4227,7 +4469,8 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // tw2de (2026-11-20, tw2de_polygon_offset, from FNXF XIII-2): bit 3 = the depth bias (poly_offset_front_enable, bit 11; D3D
   // sets the back's, bit 12, with it): the pipeline takes it as dynamic state, the draw sets the values (DrawLocked).
   {
-    static const bool polygon_offset = REXCVAR_GET(tw2de_polygon_offset);
+    static std::atomic<int8_t> polygon_offset_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool polygon_offset = rex::OnceFlag(polygon_offset_once_, [&] { return bool(REXCVAR_GET(tw2de_polygon_offset)); });
     if (polygon_offset && t.depth && (u32(cp.ModeControl) & 0x1800u))
       key.mode_control |= 8u;
   }
@@ -4557,7 +4800,8 @@ struct SeedJob {
 };
 std::vector<SeedJob> g_seed_jobs;  // RunSeedJobs (declared with the completion's, above the namespace) runs them
 bool ParallelSeeds() {
-  static const bool on = REXCVAR_GET(tw2de_memexport_parallel_seeds);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_memexport_parallel_seeds)); });
   return on;
 }
 // tw2de (2026-10-29, tw2de_memexport_write_mask): the dword ranges the frame's buffer copies wrote in place of
@@ -4587,7 +4831,8 @@ uint64_t SlotWindowLocked(u32 slot, u32 base, u32 size);  // tw2de
 bool GrowSlotExportBuffersLocked(VideoState &s, uint64_t needed);  // tw2de (2026-10-24): DrawNeedsExportFlush
 // tw2de (2026-10-24): tw2de_deko3d_direct_exports (deko3d only: its buffers are all CPU-mapped).
 bool DirectExports() {
-  static const bool on = IsDeko3D() && REXCVAR_GET(tw2de_deko3d_direct_exports);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(IsDeko3D() && REXCVAR_GET(tw2de_deko3d_direct_exports)); });
   return on;
 }
 // tw2de (2026-10-27): a window's page flags (shader_common_glsl.h, memExport: one word a 4 KB page, set to 1 when
@@ -4617,7 +4862,8 @@ uint64_t ExportFlagOffset(uint64_t window, u32) {
 constexpr uint64_t kExportMaskPrefix = 8u << 20;
 constexpr uint64_t kExportMaskCover = kExportMaskPrefix * 32;
 bool ExportMaskOn() {
-  static const bool on = DirectExports() && REXCVAR_GET(tw2de_memexport_write_mask);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(DirectExports() && REXCVAR_GET(tw2de_memexport_write_mask)); });
   return on && !ZeroCopyOn();  // tw2de (2026-10-30): no mask when the windows are guest memory itself
 }
 uint64_t ExportPrefix() {
@@ -5891,7 +6137,8 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
   if (!buffer)
     return false;
   plume::RenderCommandList *cmd = s.command_list;
-  static const bool direct_seeds = REXCVAR_GET(tw2de_deko3d_direct_seeds);
+  static std::atomic<int8_t> direct_seeds_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool direct_seeds = rex::OnceFlag(direct_seeds_once_, [&] { return bool(REXCVAR_GET(tw2de_deko3d_direct_seeds)); });
   const bool direct = DirectExports() && direct_seeds;
   const bool parallel_seeds = ParallelSeeds();
   // tw2de (2026-10-24, tw2de_deko3d_direct_seeds): the CPU writes the seeds into the export buffer itself (its
@@ -6100,7 +6347,8 @@ struct CpuReadDiag {
 
 bool CpuReadsOn() {
 #if defined(__SWITCH__)
-  static const bool on = REXCVAR_GET(tw2de_diag_cpu_reads);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_cpu_reads)); });
   return on;
 #else
   return false;
@@ -6298,7 +6546,8 @@ struct CardWriterDiag {
 
 bool CardWritersOn() {
 #if defined(__SWITCH__)
-  static const bool on = REXCVAR_GET(tw2de_diag_card_writers);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_card_writers)); });
   return on;
 #else
   return false;
@@ -7023,8 +7272,10 @@ bool g_load_log_active = false;  // tw2de (2026-11-08): tw2de_diag_load_draw_log
 void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord *vs, const ShaderRecord *ps,
              const Targets &targets, const PipelineKey &key, const SharedConstants &sc, u32 export_count,
              const GuestDevice &device) {
-  static const int32_t at = REXCVAR_GET(tw2de_renut_diag_draw_log_s);
-  static const int32_t load_frames = REXCVAR_GET(tw2de_diag_load_draw_log);
+  static std::atomic<uint64_t> at_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int32_t at = rex::OnceValue<int32_t>(at_once_, [&] { return REXCVAR_GET(tw2de_renut_diag_draw_log_s); });
+  static std::atomic<uint64_t> load_frames_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int32_t load_frames = rex::OnceValue<int32_t>(load_frames_once_, [&] { return REXCVAR_GET(tw2de_diag_load_draw_log); });
   if (at <= 0 && load_frames <= 0)
     return;
   static const auto start = std::chrono::steady_clock::now();
@@ -7852,7 +8103,8 @@ bool PictureCopy(const GuestDevice &device, const ShaderRecord *ps) {
   return !scene || device.U32(d3d::kDeviceOffsetRenderTargets) == scene->guest_va;
 }
 int32_t UpscaleFilter() {
-  static const int32_t filter = REXCVAR_GET(tw2de_renut_upscale_filter);
+  static std::atomic<uint64_t> filter_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int32_t filter = rex::OnceValue<int32_t>(filter_once_, [&] { return REXCVAR_GET(tw2de_renut_upscale_filter); });
   // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
   if (filter == 3 && tw2de::frame_interval::MoviePlaying())
     return 1;
@@ -7876,7 +8128,10 @@ bool Tw2FinalUpscale(const GuestDevice &device, const ShaderRecord *ps, uint32_t
   const int32_t filter = UpscaleFilter();
   if (filter != 1 && filter != 3)
     return false;
-  static const int32_t sw = REXCVAR_GET(tw2de_scene_width), sh = REXCVAR_GET(tw2de_scene_height);
+  static std::atomic<uint64_t> sw_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  static std::atomic<uint64_t> sh_once_{0};
+  const int32_t sw = rex::OnceValue<int32_t>(sw_once_, [&] { return REXCVAR_GET(tw2de_scene_width); });
+  const int32_t sh = rex::OnceValue<int32_t>(sh_once_, [&] { return REXCVAR_GET(tw2de_scene_height); });
   w = sw > 0 && sh > 0 ? uint32_t(sw) : 1280u;
   h = sw > 0 && sh > 0 ? uint32_t(sh) : 672u;
   // TW2 (2026-12-03, the modes' pages' resolutions as levels of one scene): "no larger than 1280x720" is asked of
@@ -8412,7 +8667,8 @@ void MotionFrameStartLocked() {
   m.matched = m.unmatched = 0;
   m.jittered = 0;
   m.jitter_mixed = false;
-  static const bool steps = REXCVAR_GET(tw2de_diag_camera_steps);
+  static std::atomic<int8_t> steps_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool steps = rex::OnceFlag(steps_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_camera_steps)); });
   if (steps) {
     const double frame_ms = m.step_frame_time == std::chrono::steady_clock::time_point{}
                                 ? 0.0
@@ -8566,7 +8822,8 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
         m.depth_scale = 1.0f;
         m.depth_bias = 0.0f;
       }
-      static const bool steps = REXCVAR_GET(tw2de_diag_camera_steps);
+      static std::atomic<int8_t> steps_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+      const bool steps = rex::OnceFlag(steps_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_camera_steps)); });
       if (steps && found) {
         float sum = 0.0f;
         for (u32 i = 0; i < 16; ++i) {
@@ -8974,7 +9231,8 @@ void MeshRepeatReport() {
   MeshRepeatStats &st = g_mesh_stats;
   if ((st.draws & 0x3FFFF) != 0)
     return;
-  static const bool on = REXCVAR_GET(tw2de_mesh_repeat_fast) || REXCVAR_GET(tw2de_mesh_repeat_verify);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_mesh_repeat_fast) || REXCVAR_GET(tw2de_mesh_repeat_verify)); });
   if (on && REXCVAR_GET(log_diagnostics)) {
     std::string refused, unarmed;
     for (u32 i = 1; i < 16; ++i)
@@ -9350,9 +9608,12 @@ void ChainClassesNote(const u8 *device_state, const DrawCall &call, const Replay
   counts.clear();
 }
 
+#include "native_state.inl"  // tw2de (2026-12-27)
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
-    static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
+    static std::atomic<int8_t> skip_inert_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool skip_inert = rex::OnceFlag(skip_inert_once_, [&] { return bool(REXCVAR_GET(tw2de_skip_inert_draws)); });
     if (skip_inert && g_tw2_open_queries <= 0) {
       const GuestDevice inert_device(device_state);
       const u32 dc = inert_device.valid() ? u32(inert_device.dev().m_ControlPacket.DepthControl) : 6u;
@@ -9977,6 +10238,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // TW2 (2026-11-13, tw2de_colour_handover): the draw's colour targets whose content a resolve destination holds,
   // before its textures are bound (a destination it samples may be one of them).
   g_colour_take_pending_count = 0;
+  bool small_draw = false;  // TW2 (2026-12-28, small_draws.inl): water or haze, drawn beside the scene it reads
+  if (SmallDrawVs(vs->hash) && !export_count && !g_draw_depth_readonly) [[unlikely]] {
+    const int small = SmallDrawStartLocked(device, call, *vs, shader_strides, vs_constants, *declaration, ps ? ps->hash : 0, targets);
+    if (small < 0)
+      return true;  // it touches no pixel
+    small_draw = small > 0;
+  }
+  if (SmallDrawsActive() && !small_draw) [[unlikely]] {
+    for (uint32_t i = 0; i < targets.color_count; ++i)
+      SmallDrawEndLocked(targets.colors[i], 0, false);
+    SmallDrawEndLocked(targets.depth, 0, false);
+  }
   if (!g_colour_cover.empty())
     ColourHandOverDrawStartLocked(device, call, vs, ps, targets, declaration, shader_strides);
   // TW2 (2026-11-14, tw2de_depth_handover_readonly): no depth write, or a depth test that never passes.
@@ -10538,7 +10811,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // picture (texture 0) at its own texture coordinate, so Renut's plain bilinear shader in its place draws what the
   // pass draws minus the anti-aliasing: the picture scaled to the output, or pixel for pixel when the Upscaler
   // enlarges it afterwards (Tw2FinalUpscale).
-  static const bool tw2_fxaa = REXCVAR_GET(tw2de_fxaa);
+  static std::atomic<int8_t> tw2_fxaa_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool tw2_fxaa = rex::OnceFlag(tw2_fxaa_once_, [&] { return bool(REXCVAR_GET(tw2de_fxaa)); });
   const bool tw2_no_fxaa = !tw2_fxaa && Tw2FinalPass(device, ps);
   plume::RenderShader *const upscale_ps = scene_copy_up ? (UpscaleFilter() == 1 ? s.lanczos2_ps.get() : s.fsr1_easu_ps.get())
                                           : tw2_no_fxaa ? s.upscale_bilinear_ps.get()
@@ -10683,7 +10957,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   EdramCarryLocked(targets);  // tw2de (2026-10-31)
   rtw_seg.Mark(11);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  HalfDepthNoteLocked(ps, targets, key);  // TW2 (2026-11-12)
+  if (!small_draw)
+    HalfDepthNoteLocked(ps, targets, key);  // TW2 (2026-11-12)
   plume::RenderCommandList *cmd = s.command_list;
   rtw::Span rtw_record(rtw::kRecord);  // tw2de (2026-11-05, seen18, [rtwork]): the draw's commands, to the draw call
   SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
@@ -10848,7 +11123,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const bool repeat_on = tw2de::OnceFlag(repeat_on_flag, [&] { return REXCVAR_GET(tw2de_repeat_draw_fast); });
     RepeatDraw &r = g_repeat;
     r.armed = false;
-    if (repeat_on && pushed && replay && replay->vs_dirty && chain.seq && !export_count && !call.tessellation &&
+    if (repeat_on && !small_draw && pushed && replay && replay->vs_dirty && chain.seq && !export_count && !call.tessellation &&
         !call.up_vertices && !call.up_indices && call.primitive != kPointList && !gpu_profile::Timed() && !draw_log &&
         !FrameDumpOn() && !IsSkinOnceVs(vs->hash) &&
         // TW2 (2026-11-14): with an output promotion on (a 1920x1080 output, dynamic resolution) only the draws after
@@ -10979,6 +11254,50 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         handed |= !targets.colors[i] || targets.colors[i]->handed;
       need(!handed && !targets.stand_in && g_colour_take_pending_count == 0, 12);
       need(geometry.instance_count == 1 && !geometry.per_instance, 13);
+      // tw2de (2026-12-27, native_state.inl): the state object of this draw. Its own conditions are fewer than the mesh repeat's: the promotions and the
+      // scene's resolves are looked at by the draw that uses it.
+      if (NativeStateOn() || NativeStateVerifyOn()) {
+        const bool read_the_same =
+            declaration == call.native_declaration &&
+            (shader_strides == call.native_strides ||
+             (shader_strides && call.native_strides && std::memcmp(shader_strides, call.native_strides, d3d::kMaxStreams * 4) == 0));
+        const u32 native_why = (why & ~((1u << 4) | (1u << 5) | (1u << 6) | (1u << 8))) | (NativePlainModesLocked() && !draw_log ? 0u : 1u << 4) |
+                               (IsSkinOnceVs(vs->hash) ? 1u << 5 : 0u) | (read_the_same ? 0u : 1u << 6) |
+                               (vs->entry && MeshPlainPs(ps_found) && !upscale_ps ? 0u : 1u << 8);
+        const bool copied = OutputPromotionOn() && g_output_copied_frame == TextureFrameLocked();
+        NativeWhyNote(call, native_why | u32(copied) << 14, vs->hash, ps_found ? ps_found->hash : 0);
+        static NativeState now;
+        now = NativeState{};
+        now.vs = vs, now.ps = ps, now.ps_found = ps_found, now.declaration = declaration;
+        now.pipeline = pipeline, now.targets = targets, now.viewport = viewport, now.sc = sc, now.key = key;
+        now.texture_mask = texture_mask;
+        now.vertex_textures = vs->entry->textureFetchMask != 0;
+        now.vs_used = vs_used, now.ps_used = ps_used;
+        if (filters)
+          now.filters = *filters;
+        std::copy(std::begin(treuse.fx), std::end(treuse.fx), std::begin(now.fx));
+        now.marks_scene = EarlyUpscaleOn() && targets.color_count && key.color_count && (key.blend_control[0] & 0x1FFF1FFF) == 0x00010001 &&
+                          (key.depth_control & 2) && (key.depth_control & 4);
+        for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
+          if ((key.color_mask >> (4 * i)) & 0xF)
+            now.colors[now.color_count++] = targets.colors[i];
+        const u32 dc = key.depth_control;
+        now.depth_counts = targets.depth && (((dc & 2) && (dc & 4)) || ((dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0));
+        now.stencil_used = targets.depth && (dc & 1);
+        now.depth_readonly = g_draw_depth_readonly;
+        now.depth_stencil_only = now.depth_counts && !((dc & 2) && (dc & 4) && ((dc >> 4) & 7u) != 0u);
+        for (u32 i = 0; i < targets.color_count; ++i)
+          now.scene_colour |= targets.colors[i]->format != plume::RenderFormat::R32_FLOAT && targets.colors[i]->format != plume::RenderFormat::R16_FLOAT;
+        now.drs_note = targets.depth && targets.color_count && targets.colors[0] &&
+                       (targets.colors[0]->scale.drs || targets.colors[0]->scale.Dynamic());
+        now.drs_geometry = !viewport.screen_space && (u32(device.dev().m_ControlPacket.DepthControl) & 6u) == 6u;
+        std::copy(std::begin(g_mesh_repeat.kind), std::end(g_mesh_repeat.kind), std::begin(now.kind));
+        now.blends_constant = DrawBlendConstant(device.dev(), key, now.blend_constant);
+        now.biased = (key.mode_control & 8u) != 0;
+        now.bias[0] = std::bit_cast<float>(device.U32(0x2A54)) * 16777216.0f;
+        now.bias[1] = std::bit_cast<float>(device.U32(0x2A50)) * (1.0f / 16.0f);
+        NativeStateNote(call.native_name, call.native_base, native_why == 0 && !copied, device, now);
+      }
       if (why) {
         for (u32 b = 0; b < 16; ++b)
           st.unarmed[b] += (why >> b) & 1u;
@@ -12214,6 +12533,7 @@ void AdvanceStreamCacheFrameLocked() {
   tw2de::renut_gpu::HookTimeReport(TextureFrameForLog());  // tw2de (2026-10-28, tw2de_diag_hook_time)
   CpuReadReportLocked();  // tw2de (2026-10-27, tw2de_diag_cpu_reads)
   ColourHandOverReportLocked();  // TW2 (2026-11-13, tw2de_colour_handover): with log_diagnostics
+  SmallDrawFrameLocked();  // TW2 (2026-12-28, small_draws.inl)
   LookAheadReportLocked();  // TW2 (2026-11-14, tw2de_lookahead)
   ChainStatsReportLocked();  // TW2 (2026-11-13, diagnostic)
   // tw2de (2026-10-27): a long render-thread frame with memexport work, by part.
@@ -12393,6 +12713,9 @@ void AdvanceStreamCacheFrameLocked() {
   // The memos may hold entries about to go.
   g_stream_memo.Clear();
   g_index_memo.Clear();
+#if defined(PLUME_DEKO3D)
+  PreparedMeshesClear();  // tw2de (2026-12-27)
+#endif
   // tw2de: tw2de_renut_memory_policy's idle time (Renut's kStreamCacheIdleFrames without it).
   const uint64_t idle_frames = tw2de::renut_gpu::StreamCacheIdleFrames(kStreamCacheIdleFrames);
   std::erase_if(g_stream_cache, [idle_frames](auto &entry) {
@@ -12764,7 +13087,8 @@ bool g_la_off = false;  // an error was seen
 uint64_t g_colour_part_swaps = 0, g_colour_part_copies = 0;  // tw2de_colour_handover_part (below)
 
 bool LookAheadOn() {
-  static const bool on = REXCVAR_GET(tw2de_lookahead) && IsDeko3D();
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_lookahead) && IsDeko3D()); });
   return on && !g_la_off;
 }
 
@@ -12934,6 +13258,11 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
   bool take = clear_rect && (clear_flags & 0x10) && ((clear_flags & 0x20) || !surface->stencil_used) &&
               clear_rect->left <= 0 && clear_rect->top <= 0 && clear_rect->right >= int32_t(surface->width) &&
               clear_rect->bottom >= int32_t(surface->height);
+  if (SmallDrawsActive()) {  // TW2 (2026-12-28, small_draws.inl)
+    SmallDrawEndLocked(surface, 0, take);
+    if (!surface->handed)
+      return;
+  }
   std::vector<HostTexture *> holders;
   for (HostTexture *d : g_handed)
     if (d->handed_from == surface)
@@ -13096,8 +13425,10 @@ bool ColourResolveDrawable(plume::RenderFormat format) {
 // other content gets it first when the resolve does not cover it.
 bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const plume::RenderRect &rect, uint32_t host_x,
                                  uint32_t host_y, bool level0) {
-  static const bool on = REXCVAR_GET(tw2de_colour_handover);
-  static const bool rows_on = REXCVAR_GET(tw2de_colour_handover_rows);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_handover)); });
+  static std::atomic<int8_t> rows_on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool rows_on = rex::OnceFlag(rows_on_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_handover_rows)); });
   const uint32_t w = s->scale.Size(s->width), h = s->scale.Size(s->height);
   // The whole target, or (tw2de_colour_handover_rows) its first rows at its full width: the destination is of the
   // resolved rect's size either way (EdramTilesOf: the console's scale, so host and guest sizes are the same).
@@ -13221,7 +13552,8 @@ bool ColourTakeLocked(HostTexture &d, HostSurface &s) {
     FrameDumpNoteLocked(fmt::format("  [take] {:08X} takes image {} of target {:08X}; the target goes on in {} ({}{})",
                                     d.guest_va, diag_target, s.guest_va, s.generation,
                                     fresh ? "new" : "the spare", diag_retired ? ", the spare was retired" : ""));
-  static const bool poison = REXCVAR_GET(tw2de_diag_colour_handover_poison);
+  static std::atomic<int8_t> poison_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool poison = rex::OnceFlag(poison_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_colour_handover_poison)); });
   if (fresh || poison) {
     s.needs_clear = true;  // BindTargets: a new image starts transparent black (or, the test, any given one magenta)
     s.poison = poison;
@@ -13236,6 +13568,11 @@ bool ColourTakeLocked(HostTexture &d, HostSurface &s) {
 void ColourHandOverBeforeWriteLocked(HostSurface *surface, int take) {
   if (!surface || !surface->handed || surface->depth)
     return;
+  if (SmallDrawsActive()) {  // TW2 (2026-12-28, small_draws.inl)
+    SmallDrawEndLocked(surface, 0, take != 0);
+    if (!surface->handed)
+      return;
+  }
   std::vector<HostTexture *> holders;
   for (HostTexture *d : g_handed)
     if (d->handed_from == surface)
@@ -13475,7 +13812,8 @@ ColourTwin *ColourTwinFor(const HostSurface *c) {
 // 5 or 6 when the draw's part overwrite of 'c' can go without the resolve drawn (noted in g_colour_part); -2 when
 // its one destination's content turned out dead (given up); else 0.
 int ColourPartPrepareLocked(HostSurface *c, const plume::RenderRect &rect) {
-  static const bool on = REXCVAR_GET(tw2de_colour_handover_part);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_handover_part)); });
   auto &s = State();
   if (!on || !IsDeko3D() || !s.resolve_copy_ps || c->samples != plume::RenderSampleCount::COUNT_1 ||
       !s.resolve_copy_pipelines.count(uint32_t(c->format)) || !s.resolve_copy_pipelines[uint32_t(c->format)])
@@ -13651,7 +13989,8 @@ void ColourHandOverDrawStartLocked(const GuestDevice &device, const DrawCall &ca
       continue;  // not written by this draw: its content stays where it is
     int kind = 0, why = 0;
     plume::RenderRect part;
-    static const bool frame_start = REXCVAR_GET(tw2de_colour_handover_frame_start);
+    static std::atomic<int8_t> frame_start_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool frame_start = rex::OnceFlag(frame_start_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_handover_frame_start)); });
     if (ColourCoverDeadLocked(c))
       kind = 2;
     else if (frame_start && c == g_colour_presented && c->generation == g_colour_presented_generation &&
@@ -14075,10 +14414,13 @@ void HalfDepthNoteLocked(const ShaderRecord *ps, const Targets &t, const Pipelin
     HalfDepthFillLocked(t);
 }
 
+#include "small_draws.inl"  // TW2 (2026-12-28)
+
 // TW2 (2026-11-13, tw2de_half_depth_skip_copy): the copy shader's draw into 't': noted as HalfDepthNoteLocked notes
 // it, and not drawn (true), when the host's fill stands for it.
 bool HalfDepthSkipLocked(const Targets &t) {
-  static const bool on = REXCVAR_GET(tw2de_half_depth_fill) && REXCVAR_GET(tw2de_half_depth_skip_copy);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_half_depth_fill) && REXCVAR_GET(tw2de_half_depth_skip_copy)); });
   if (!on || g_tw2_open_queries > 0 || !t.color_count || !t.colors[0] || t.depth)
     return false;
   const HostSurface *c = t.colors[0];
@@ -14098,7 +14440,8 @@ bool HalfDepthSkipLocked(const Targets &t) {
 // TW2 (2026-11-13, tw2de_half_depth_skip_copy): a depth resolve of the half-size depth target the copy was for: the
 // target is filled first, so the resolve reads this frame's depth (on the console the copy is in EDRAM by then).
 void HalfDepthBeforeResolveLocked(HostSurface *depth) {
-  static const bool on = REXCVAR_GET(tw2de_half_depth_fill) && REXCVAR_GET(tw2de_half_depth_skip_copy);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_half_depth_fill) && REXCVAR_GET(tw2de_half_depth_skip_copy)); });
   if (!on || !depth || !depth->depth || g_half_depth.frame != TextureFrameLocked() ||
       depth->width != g_half_depth.width || depth->height != g_half_depth.height)
     return;
@@ -14371,6 +14714,7 @@ void DepthHandOverBeforeRetireLocked(HostSurface *surface) {
   for (ColourTwin &twin : g_colour_twins)  // TW2 (2026-11-14, tw2de_colour_handover_part)
     if (twin.surface == surface)
       twin = {};
+  SmallDrawEndLocked(surface, 0, true);  // TW2 (2026-12-28, small_draws.inl)
   if (!surface || !surface->handed)
     return;
   const bool list = Video::EnsureCommandListLocked();
@@ -14458,11 +14802,18 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+  if (surface && SmallDrawsActive()) {  // TW2 (2026-12-28, small_draws.inl): a resolve of all of it makes its destination's old picture dead
+    const bool whole = dest_level == 0 && dest_slice == 0 && dest_x == 0 && dest_y == 0 &&
+                       (!source_rect || (source_rect->x1 <= 0 && source_rect->y1 <= 0 && source_rect->x2 >= int32_t(surface->width) &&
+                                         source_rect->y2 >= int32_t(surface->height)));
+    SmallDrawEndLocked(surface, whole ? dest_texture_va : 0, false);
+  }
   // gpu_profile: by the surface resolved (tw2de 2026-10-25; was one "resolves" for all).
   static const uint32_t kProfileLabel = gpu_profile::Label("resolves");
   gpu_profile::Mark(s, surface ? ResolveProfileLabel(surface, (dest_texture_va ? 1u : 0u) | ((flags & 0x300) ? 2u : 0u))
                                : kProfileLabel);
-  static const bool final_reads = REXCVAR_GET(tw2de_diag_final_reads);
+  static std::atomic<int8_t> final_reads_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool final_reads = rex::OnceFlag(final_reads_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_final_reads)); });
   if (final_reads && surface && !surface->depth && surface->width == 1280 && surface->height == 720) {
     struct Entry {
       uint32_t count = 0;
@@ -15178,7 +15529,8 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   // from that image, through a view with the texture's own mapping (tw2de_colour_handover_present); if it cannot be,
   // the resolve is drawn into the texture first.
   if ((texture->handed_from || texture->held_current) && Video::EnsureCommandListLocked()) {
-    static const bool direct = REXCVAR_GET(tw2de_colour_handover_present);
+    static std::atomic<int8_t> direct_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool direct = rex::OnceFlag(direct_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_handover_present)); });
     uint32_t slot = UINT32_MAX;
     if (direct && HoldsColour(*texture))
       slot = DepthHandOverSlotLocked(*texture, texture->view_desc.componentMapping, nullptr);
@@ -15384,7 +15736,8 @@ struct ReadWaitStats {
 } g_read_wait;
 
 void BeforeGuestFileRead(uint32_t guest_buffer, uint32_t bytes) {
-  static const bool on = REXCVAR_GET(tw2de_renut_read_waits_exports);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_read_waits_exports)); });
   if (!on || !bytes || render_thread::IsCurrent())
     return;
   const auto t0 = std::chrono::steady_clock::now();

@@ -181,6 +181,9 @@ uvec3 getStackedTextureDimensions(uint t)
     return d;
 }
 
+// TW2 (2026-12-28): the host layers less one, in the word's bits 20-25 (render/draw.cpp FillTextureSlot): no size query a fetch.
+float stackedLayers(uint t) { return float(((t >> 20u) & 63u) + 1u); }
+
 struct StackedCoords
 {
     vec3 coord0;
@@ -190,9 +193,11 @@ struct StackedCoords
 
 StackedCoords getStackedCoords(uint t, vec3 uvw, vec3 offset)
 {
-    uvec3 d = getStackedTextureDimensions(t);
-    vec2 uv = uvw.xy + offset.xy / vec2(d.xy);
-    float layer = uvw.z * float(d.z) + offset.z;
+    vec2 uv = uvw.xy;
+    if (offset.x != 0.0 || offset.y != 0.0)
+        uv += offset.xy / vec2(getStackedTextureDimensions(t).xy);
+    float layers = stackedLayers(t);
+    float layer = uvw.z * layers + offset.z;
     float first = floor(layer);
     StackedCoords c;
     c.weight = 0.0;
@@ -201,7 +206,6 @@ StackedCoords getStackedCoords(uint t, vec3 uvw, vec3 offset)
         first = floor(layer - 0.5);
         c.weight = layer - 0.5 - first;
     }
-    float layers = float(d.z);
     float second = first + 1.0;
     if ((t & RENUT_STACKED_LAYER_WRAP) != 0u)
     {
@@ -214,11 +218,31 @@ StackedCoords getStackedCoords(uint t, vec3 uvw, vec3 offset)
     return c;
 }
 
-// Both layers are always sampled: implicit derivatives need uniform control flow.
+#ifdef TW2DE_STAGE_PIXEL
+#define DK_UV_DX(uv) dFdx(uv)
+#define DK_UV_DY(uv) dFdy(uv)
+#else
+#define DK_UV_DX(uv) vec2(0.0)
+#define DK_UV_DY(uv) vec2(0.0)
+#endif
+
+// TW2 (2026-12-28): the nearer layer, and the other one only where it is seen (its weight over 1/512: less than half a step of 8 bits). The
+// game asks for a layer's centre: both layers of each of its ground's eight fetches were sampled for a weight of 0. The derivatives are taken
+// before the branch.
 vec4 tfetchStacked(uint t, uint s, vec3 uvw, vec3 offset)
 {
     StackedCoords c = getStackedCoords(t, uvw, offset);
-    return mix(texture(sampler2DArray(dkh(t, s)), c.coord0), texture(sampler2DArray(dkh(t, s)), c.coord1), c.weight);
+    bool nearSecond = c.weight > 0.5;
+    vec3 nearCoord = vec3(c.coord0.xy, nearSecond ? c.coord1.z : c.coord0.z);
+    float farWeight = nearSecond ? 1.0 - c.weight : c.weight;
+    vec4 color = texture(sampler2DArray(dkh(t, s)), nearCoord);
+    vec2 dx = DK_UV_DX(c.coord0.xy), dy = DK_UV_DY(c.coord0.xy);
+    if (farWeight > 1.0 / 512.0)
+    {
+        vec3 farCoord = vec3(c.coord0.xy, nearSecond ? c.coord0.z : c.coord1.z);
+        color = mix(color, textureGrad(sampler2DArray(dkh(t, s)), farCoord, dx, dy), farWeight);
+    }
+    return color;
 }
 
 vec4 tfetchStackedLevel(uint t, uint s, vec3 uvw, vec3 offset, float lod)

@@ -7,6 +7,21 @@
 #include <rex/thread/mutex.h>
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
 
+// tw2de (2026-12-28, from fnxf_xiii_lr): the NRO's code, read-only data, data and bss on 2 MB blocks (sdk/src/ui/switch_code_blocks.cpp). Read from
+// tw2de.toml there, before the cvars; defined here so the keys are known.
+REXCVAR_DEFINE_BOOL(tw2de_code_blocks, true, "Game/Enhancements",
+                    "The NRO's code and read-only data on a copy in line with 2 MB blocks (fewer TLB misses; their size of memory again). "
+                    "Read from tw2de.toml at start: = false there turns it off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_code_blocks_data, true, "Game/Enhancements",
+                    "With tw2de_code_blocks: the NRO's data and bss on 2 MB blocks too. Read from tw2de.toml at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(log_code_blocks, false, "Game/Logs", "[code blocks]: where the NRO's code and data are")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if defined(__SWITCH__)
+extern "C" const char* RexCodeBlocksStatus(void);
+#endif
+
 // tw2de (2026-10-22): the SDK's Switch profiler reads this flag by name (switch_perf.cpp), and only a title that
 // defines it can set it from tw2de.toml; without it, only the stacks_profile.flag file in log/ turned sampling on.
 REXCVAR_DEFINE_BOOL(tw2de_show_compile_notice, true, "tw2de",
@@ -60,6 +75,9 @@ bool EnhancementActive(EnhancementGroup group, bool own_key) {
 void ApplyMasterSwitches() {}
 
 void LogEnhancements() {
+#if defined(__SWITCH__)
+  if (REXCVAR_GET(log_code_blocks)) REXLOG_INFO("{}", RexCodeBlocksStatus());
+#endif
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[enhancements] cpu {} non-cpu {} verify {}", REXCVAR_GET(tw2de_cpu_enhancements),
               REXCVAR_GET(tw2de_noncpu_enhancements), REXCVAR_GET(tw2de_cpu_verify));
   // tw2de (2026-10-22): before the module launches (OnPostSetup), so no region is open when it changes.

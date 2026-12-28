@@ -308,7 +308,9 @@ def convert(body, c):
                     new.append(over + ':')
         if l.strip() == 'REX_FUNC_PROLOGUE();':
             for r in sorted({r for t in taken for r in t[2]}, key=order):
-                new.append('\tREX_LOOP_LOCAL(%s, ll_%s, ctx.%s);' % (type_of(r), r, r))
+                decl = '\tREX_LOOP_LOCAL(%s, ll_%s, ctx.%s);' % (type_of(r), r, r)
+                if decl not in body:  # tw2de (2026-12-28): a function converted before, with one more loop to convert now
+                    new.append(decl)
     c.done += len(taken)
     c.functions += 1
     c.registers += sum(len(t[2]) for t in taken)
