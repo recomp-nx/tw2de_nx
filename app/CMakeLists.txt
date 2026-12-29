@@ -336,7 +336,7 @@ endif()
 rexglue_switch_add_nro(tw2de
     NAME "TW2DE NX"
     AUTHOR "recomp-nx"
-    VERSION "0.3.0"
+    VERSION "0.4.0"
     ${TW2DE_ICON_ARG}
     ${TW2DE_ROMFS_ARG})
 
