@@ -168,6 +168,9 @@ set(TW2DE_SOURCES
     src/cpu/tw2de_switch_ui.cpp  # TW2 (2026-11-14): the game's interface for the Switch (pack0.dzip's patched view)
     src/cpu/tw2de_switch_ui_core.cpp
     src/cpu/tw2de_render_frame.cpp  # TW2 (2026-11-12): the render thread's refresh frames (the black frames)
+    src/cpu/tw2de_native_device.cpp  # tw2de (2026-12-28): Direct3D's setters
+    src/cpu/tw2de_native_draw_list.cpp  # tw2de (2026-12-29): the scene's list of things to draw
+    src/cpu/tw2de_native_visibility.cpp  # tw2de (2026-12-28): the two visibility walks of the scene
     src/cpu/tw2de_native_reverb.cpp  # TW2 (2026-11-14): FMOD's reverb (sub_82968720) as native code
     src/cpu/tw2de_native_pose.cpp  # TW2 (2026-12-23): the animation jobs' poses, bone matrices and palettes as native code
     src/cpu/tw2de_indirect_census.cpp  # TW2 (2026-12-23): tw2de_diag_indirect_census (a build with app/indirect_census_on.txt)

@@ -213,6 +213,7 @@ struct HostTexture {
   uint64_t handed_generation = 0;
   uint64_t handed_writes = 0;
   // TW2 (2026-11-14, tw2de_lookahead; render/draw.cpp "Look-ahead").
+  bool cond_copy_open = false;  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): its copy may still be left out
   bool la_dead = false;   // its content was given up: the next item to touch it is a resolve over all of it
   bool la_watch = false;  // its content was copied with the queue not telling: which comes first, a use or a resolve
   bool la_hint = false;   // last time a resolve came first, close by: the queue is worth a short wait
@@ -321,6 +322,11 @@ void DepthHandOverForgetLocked(HostTexture &dest);
 // tw2de (2026-11-08): a destination left in a target's image drawn into its own texture (for a copy of it).
 // 0 nothing to draw, 1 drawn from a target's image, 2 from a held image, 3 / 4 the same failed.
 int DepthHandOverMaterialiseLocked(HostTexture &dest);
+// tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy) (render/draw.cpp): its copy is read; before lists go to the GPU ('all': the open one too); a
+// slot's GPU work is done.
+void CondCopyNeedLocked(HostTexture &dest);
+void CondCopyBeforeSubmitLocked(bool all);
+void CondCopySlotFreeLocked(uint32_t slot);
 // TW2 (2026-11-14, tw2de_lookahead): a bind of a destination with la_dead or la_watch set (render/draw.cpp), and
 // whether six fetch words (TextureFetch::FromHeader of a resolve's destination header) name 't's data.
 void LookAheadUsedLocked(HostTexture &t);

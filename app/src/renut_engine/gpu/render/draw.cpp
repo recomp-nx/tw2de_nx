@@ -1,7 +1,11 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+#include "cpu/tw2de_native_setters.h"  // tw2de (2026-12-28): StateChanged
 #include "renut_engine/gpu/render/draw.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <optional>
@@ -95,6 +99,12 @@ REXCVAR_DEFINE_INT32(tw2de_renut_upscale_filter, 2, "Game/Enhancements",
     .range(0, 4)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // TW2 (2026-11-15, the user: "Give an option to turn off completely AA"; the boot menu's Anti-aliasing: Off).
+REXCVAR_DEFINE_BOOL(tw2de_colour_lazy_copy, true, "Game/Enhancements",
+                    "tw2de_colour_handover: a resolve drawn after all because its target is drawn into is drawn as a "
+                    "draw the GPU can still be told to leave out, and is left out when the texture is overwritten by "
+                    "its next resolve before anything reads it and before the copy goes to the GPU (Mafia II resolves "
+                    "its scene copy again before it reads it: two 1280x720 copies a frame). Same pixels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_fxaa, true, "Game/Enhancements",
                     "TW2's own anti-aliasing: the FXAA of its last pass before the GUI. false: that pass only "
                     "scales the picture (Renut's plain bilinear shader in place of the game's), and the Upscaler's "
@@ -391,11 +401,6 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_chain_classes, false, "Game/Enhancements",
                     "Diagnostic (2026-12-17): what each draw changed against the draw before it, as a set of kinds "
                     "(the chain hint's chunks, the device's geometry and target words, the call); the sets counted, "
                     "the commonest logged as a [chain classes] line every 524,288 draws")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(tw2de_renut_inline_line_compare, false, "Game/Enhancements",
-                    "OFF by default since package 36r: the console's 36q profile had PushSharedConstants 2.7 -> 4.9 % of "
-                    "the render thread (memcmp stops at the first differing word; the whole-line compare does not). Renut's renderer on deko3d: the pushed shared constants' 64-byte lines are compared with what the "
-                    "GPU holds by inline loads instead of a memcmp call per line (21 a draw). Off: memcmp")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_renut_stream_mask, true, "Game/Enhancements",
                     "Renut's renderer: a draw's vertex streams are walked by the layout's mask of used streams instead "
@@ -2913,12 +2918,23 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     u32 count = 0;
     while (first + count < 64 && ((remaining >> (63 - (first + count))) & 1))
       ++count;
-    alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+    // tw2de (2026-12-30): with the second thread (tw2de_renut_record.cpp) made where it reads them.
+    alignas(16) u32 stack[64 * kConstantGroupBytes / 4];
+    void *const there = plume::Deko3DPushUniformSpace(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes);
+    u32 *const lanes = there ? static_cast<u32 *>(there) : stack;
     for (u32 k = 0; k < count; ++k) {
       const u32 group = first + k;
       const u8 *guest = constants.Register(group * 4);
+#if defined(__aarch64__)
+      // tw2de (2026-12-29): read once, kept and swapped in one pass (two copies and a pass over them before).
+      const uint8x16x4_t q = vld1q_u8_x4(guest);
+      vst1q_u8_x4(last.bytes + group * kConstantGroupBytes, q);
+      vst1q_u8_x4(reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)),
+                  uint8x16x4_t{{vrev32q_u8(q.val[0]), vrev32q_u8(q.val[1]), vrev32q_u8(q.val[2]), vrev32q_u8(q.val[3])}});
+#else
       std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
       std::memcpy(lanes + k * (kConstantGroupBytes / 4), guest, kConstantGroupBytes);
+#endif
       last.valid[group / 8] |= 0xFu << (group % 8 * 4);
       const u32 lits = (last.literal_regs[group / 8] >> (group % 8 * 4)) & 0xFu;
       if (lits) {
@@ -2927,9 +2943,12 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
       }
       remaining &= ~(uint64_t(1) << (63 - group));
     }
+#if !defined(__aarch64__)
     for (u32 k = 0; k < count * (kConstantGroupBytes / 4); ++k)
       lanes[k] = std::byteswap(lanes[k]);
-    plume::Deko3DPushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
+#endif
+    if (!there)
+      plume::Deko3DPushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
                              count * kConstantGroupBytes);
     pushed_bytes += count * kConstantGroupBytes;
   }
@@ -3007,17 +3026,12 @@ inline bool FloatsHeld(const ConstantUpload &last, const u32 *used, const Shader
 }
 
 // SharedConstants: the lines that differ from what the buffer holds.
-// tw2de (2026-10-20, from sa2-nx, tw2de_renut_inline_line_compare): whether a line of the shared constants differs from the held
-// one: a whole 64-byte line as fixed-size loads the compiler keeps inline (a memcmp call per line before: 21 calls a
-// draw, the render thread's memcmp of the first console profile); the 16-byte tail by memcmp.
+// Whether a line of the shared constants differs from the held one, in place (tw2de, 2026-12-29: a memcmp call a line before, 0.2 ms a frame on the
+// game's drawing thread); the last, shorter one by memcmp.
 inline bool SharedLineDiffers(const u8 *a, const u8 *b, u32 n) {
-  static std::atomic<int8_t> inline_on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
-  const bool inline_on = rex::OnceFlag(inline_on_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_inline_line_compare)); });
-  static std::atomic<int8_t> neon_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
-  const bool neon = rex::OnceFlag(neon_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_neon_compare)); });  // tw2de (2026-10-20, from sa2-nx): sa2_line_compare.h
-  if (n != 64 || !inline_on)
-    return std::memcmp(a, b, n) != 0;
-  return tw2de::renut_gpu::Line64Differs(a, b, neon);
+  if (n == 64)
+    return tw2de::renut_gpu::Line64Differs(a, b, true);
+  return std::memcmp(a, b, n) != 0;
 }
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the pushes counted; 'equal_lines' (bit i = 64-byte line i) are lines the
@@ -3072,8 +3086,6 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
 void PushSharedFirstVertex(plume::RenderCommandList *cmd, u32 first_vertex) {
   constexpr u32 kLine = 64;
   constexpr u32 kSize = u32(sizeof(SharedConstants));
-  constexpr u32 kAt =
-      u32((offsetof(SharedConstants, tessellation) + 3 * sizeof(SharedConstants::tessellation[0])) / kLine) * kLine;
   ++g_shared_pushes;
   SharedConstants &held = g_bound.pushed_shared;
   auto word = held.tessellation[3];
@@ -3081,10 +3093,12 @@ void PushSharedFirstVertex(plume::RenderCommandList *cmd, u32 first_vertex) {
   uint64_t pushed_bytes = 0;
   if (std::memcmp(&word, &held.tessellation[3], sizeof(word)) != 0) {
     held.tessellation[3] = word;
-    const u32 n = std::min(kLine, kSize - kAt);
-    plume::Deko3DPushUniform(cmd, g_pushed_buffers.address + kPushedSharedOffset, kSize, kAt,
-                             reinterpret_cast<const u8 *>(&held) + kAt, n);
-    pushed_bytes = n;
+    // tw2de (2026-12-29): the one word (its whole line of 64 bytes before).
+    plume::Deko3DPushUniform(cmd, g_pushed_buffers.address + kPushedSharedOffset, kSize,
+                             u32(reinterpret_cast<const u8 *>(&held.tessellation[3]) - reinterpret_cast<const u8 *>(&held)), &held.tessellation[3],
+                             u32(sizeof(word)));
+    static_assert(sizeof(word) % 4 == 0);
+    pushed_bytes = sizeof(word);
   }
   tw2de::renut_gpu::CountPushedConstants(pushed_bytes, 1);
 }
@@ -11253,6 +11267,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       for (u32 i = 0; i < targets.color_count; ++i)
         handed |= !targets.colors[i] || targets.colors[i]->handed;
       need(!handed && !targets.stand_in && g_colour_take_pending_count == 0, 12);
+      // (its state object: of the depth alone, a hand-over does not matter to a draw that only reads it)
+      bool handed_colour = false;
+      for (u32 i = 0; i < targets.color_count; ++i)
+        handed_colour |= !targets.colors[i] || targets.colors[i]->handed;
+      const bool handed_fits = targets.depth && targets.depth->handed && g_draw_depth_readonly && !handed_colour && !targets.stand_in &&
+                               g_colour_take_pending_count == 0;
       need(geometry.instance_count == 1 && !geometry.per_instance, 13);
       // tw2de (2026-12-27, native_state.inl): the state object of this draw. Its own conditions are fewer than the mesh repeat's: the promotions and the
       // scene's resolves are looked at by the draw that uses it.
@@ -11261,10 +11281,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
             declaration == call.native_declaration &&
             (shader_strides == call.native_strides ||
              (shader_strides && call.native_strides && std::memcmp(shader_strides, call.native_strides, d3d::kMaxStreams * 4) == 0));
-        const u32 native_why = (why & ~((1u << 4) | (1u << 5) | (1u << 6) | (1u << 8))) | (NativePlainModesLocked() && !draw_log ? 0u : 1u << 4) |
+        const u32 native_why = (why & ~((export_count || call.tessellation ? 0u : 1u << 2) | (handed_fits ? 1u << 12 : 0u) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8))) | (NativePlainModesLocked() && !draw_log ? 0u : 1u << 4) |
                                (IsSkinOnceVs(vs->hash) ? 1u << 5 : 0u) | (read_the_same ? 0u : 1u << 6) |
                                (vs->entry && MeshPlainPs(ps_found) && !upscale_ps ? 0u : 1u << 8);
-        const bool copied = OutputPromotionOn() && g_output_copied_frame == TextureFrameLocked();
+        const bool copied = NativeOutputPhase() && NativePromotes(targets);  // (2026-12-29: only the draw that promotes a target)
         NativeWhyNote(call, native_why | u32(copied) << 14, vs->hash, ps_found ? ps_found->hash : 0);
         static NativeState now;
         now = NativeState{};
@@ -11276,7 +11296,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         if (filters)
           now.filters = *filters;
         std::copy(std::begin(treuse.fx), std::end(treuse.fx), std::begin(now.fx));
-        now.marks_scene = EarlyUpscaleOn() && targets.color_count && key.color_count && (key.blend_control[0] & 0x1FFF1FFF) == 0x00010001 &&
+        // (2026-12-29) Only a draw that would mark it (the same condition as above): without g_early_scene_candidate every draw of this shape waited, with
+        // dynamic resolution, for a mark none of them made: half of a frame's draws went the whole way.
+        now.marks_scene = g_early_scene_candidate && EarlyUpscaleOn() && targets.color_count && key.color_count && (key.blend_control[0] & 0x1FFF1FFF) == 0x00010001 &&
                           (key.depth_control & 2) && (key.depth_control & 4);
         for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
           if ((key.color_mask >> (4 * i)) & 0xF)
@@ -12743,6 +12765,123 @@ StreamCacheMemory StreamCacheMemoryLocked() {
 
 namespace {
 
+// tw2de (2026-12-28, from tw2de_nx, tw2de_colour_lazy_copy): conditional copies. A resolve left in its target's image and drawn after
+// all because the target is about to be drawn into (ColourHandOverDrawStartLocked) is drawn indirectly
+// (plume::Deko3DDrawInstancedIndirect): its instance count sits in CPU- and GPU-uncached memory the GPU reads when it
+// reaches the draw. While nothing has read the texture since (CondCopyNeedLocked: any read layout, the front buffer)
+// and the list holding the copy has not been submitted (CondCopyBeforeSubmitLocked), the copy is open; a resolve that
+// overwrites the whole texture (left in its target's image: ColourHandOverResolveLocked) then sets the count to 0: the
+// copy is left out, its result never seen. Anything else keeps it (it is drawn as before).
+struct CondCopy {
+  HostTexture *texture = nullptr;
+  uint32_t *params = nullptr;  // its DkDrawIndirectData
+  uint64_t generation = 0;     // VideoState::list_generation when recorded
+  bool depth = false;          // a depth resolve's (MaterialiseLocked)
+};
+std::vector<CondCopy> g_cond_copies;  // the open ones
+struct CondBlock {
+  uint32_t *cpu = nullptr;
+  uint64_t gpu = 0;
+  uint32_t used = 0;
+  bool failed = false;
+};
+constexpr uint32_t kCondEntries = 64;  // a slot's frame at most; past that the copies are plain draws
+CondBlock g_cond_blocks[kFramesInFlight];
+bool g_cond_arm = false;              // ColourHandOverDrawStartLocked: materialisations before a draw's write
+bool g_cond_request = false;          // ColourMaterialiseLocked: DrawResolveCopy draws conditionally
+uint32_t *g_cond_params = nullptr;    // DrawResolveCopy: the parameters of the conditional draw it made
+uint64_t g_cond_stats[3];             // made, kept, left out (colour)
+uint64_t g_cond_depth_stats[3];       // the same, depth (MaterialiseLocked)
+uint64_t g_restore_exchanges = 0;     // tw2de (2026-12-28, from tw2de_nx): RestoreExchangeLocked's, since the last report
+
+bool LazyCopyOn() {
+  static std::atomic<int8_t> on_once_{-1};  // rex/once.h
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_colour_lazy_copy) && IsDeko3D()); });
+  return on;
+}
+
+// A conditional draw's parameters in the slot's block (DkDrawIndirectData: 3 vertices, 1 instance), or null.
+uint32_t *CondParamsLocked() {
+#if defined(PLUME_DEKO3D)
+  auto &s = State();
+  CondBlock &b = g_cond_blocks[s.frame];
+  if (!b.cpu && !b.failed) {
+    void *cpu = nullptr;
+    uint64_t gpu = 0;
+    b.failed = !plume::Deko3DMakeParamBlock(s.device.get(), kCondEntries * 16, &cpu, &gpu);
+    b.cpu = static_cast<uint32_t *>(cpu);
+    b.gpu = gpu;
+  }
+  if (!b.cpu || b.used >= kCondEntries)
+    return nullptr;
+  uint32_t *p = b.cpu + 4 * b.used++;
+  p[0] = 3;  // vertex count
+  p[1] = 1;  // instance count
+  p[2] = 0;  // first vertex
+  p[3] = 0;  // first instance
+  return p;
+#else
+  return nullptr;
+#endif
+}
+
+#if defined(PLUME_DEKO3D)
+uint64_t CondParamsGpuLocked(const uint32_t *params) {
+  const CondBlock &b = g_cond_blocks[State().frame];
+  return b.gpu + uint64_t(params - b.cpu) * 4u;
+}
+#endif
+
+void CondCopyCloseLocked(size_t i, bool leave_out) {
+  CondCopy &c = g_cond_copies[i];
+  uint64_t *stats = c.depth ? g_cond_depth_stats : g_cond_stats;
+  if (leave_out) {
+    reinterpret_cast<volatile uint32_t *>(c.params)[1] = 0u;  // the instance count: the GPU draws nothing
+    ++stats[2];
+  } else {
+    ++stats[1];
+  }
+  c.texture->cond_copy_open = false;
+  g_cond_copies[i] = g_cond_copies.back();
+  g_cond_copies.pop_back();
+}
+
+void CondCopyNeedImpl(HostTexture &d) {
+  for (size_t i = 0; i < g_cond_copies.size(); ++i)
+    if (g_cond_copies[i].texture == &d) {
+      CondCopyCloseLocked(i, false);
+      return;
+    }
+  d.cond_copy_open = false;
+}
+
+// 'd' is overwritten whole before anything read it: its open copy is left out.
+void CondCopyDropLocked(HostTexture &d) {
+  if (!d.cond_copy_open)
+    return;
+  for (size_t i = 0; i < g_cond_copies.size(); ++i)
+    if (g_cond_copies[i].texture == &d) {
+      CondCopyCloseLocked(i, true);
+      return;
+    }
+  d.cond_copy_open = false;
+}
+
+// Before a list of the frame goes to the GPU (backend/video.cpp): the copies in it stay as they are. 'all': the open
+// list goes too; else only the lists before it.
+void CondCopyBeforeSubmitImpl(bool all) {
+  const uint64_t open_list = State().list_generation;
+  for (size_t i = g_cond_copies.size(); i-- > 0;)
+    if (all || g_cond_copies[i].generation != open_list)
+      CondCopyCloseLocked(i, false);
+}
+
+// A slot's GPU work is done (backend/video.cpp, after its fence): its parameters are free again.
+void CondCopySlotFreeImpl(uint32_t slot) {
+  if (slot < kFramesInFlight)
+    g_cond_blocks[slot].used = 0;
+}
+
 // Clears on explicit targets (framebuffer bound as for a draw). A color clear
 // reaches the targets over the same EDRAM in other host formats too
 // (ColorAliasesLocked): on the console the clear writes the memory, whatever
@@ -12915,7 +13054,15 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
                     : 0.0f;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
-  cmd->drawInstanced(3, 1, 0, 0);
+  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): conditional when asked (MaterialiseLocked, a resolve without the words).
+  uint32_t *cond = g_cond_request && !words ? CondParamsLocked() : nullptr;
+#if defined(PLUME_DEKO3D)
+  if (cond)
+    plume::Deko3DDrawInstancedIndirect(cmd, CondParamsGpuLocked(cond));
+  else
+#endif
+    cmd->drawInstanced(3, 1, 0, 0);
+  g_cond_params = cond;
   OcclusionQueriesExcludeEndLocked();
   TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
 
@@ -12969,15 +13116,30 @@ bool MaterialiseLocked(HostTexture &d, bool words) {
     return ColourMaterialiseLocked(d);  // TW2 (2026-11-13, tw2de_colour_handover)
   ++g_texture_epoch;
   const ClearRect src{d.last_src[0], d.last_src[1], d.last_src[2], d.last_src[3]};
+  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): before a bind of its target the copy is drawn conditionally; an open one before it is
+  // overwritten by this one.
+  CondCopyDropLocked(d);
+  const bool cond = g_cond_arm && !words && LazyCopyOn();
   if (HostSurface *source = d.handed_from) {
     const bool same = source->texture && source->generation == d.handed_generation &&
                       DepthStamp(source) == d.handed_writes;
     UnhandLocked(d);
-    if (same && ResolveDepth(source, &d, src, d.last_dest_x, d.last_dest_y, words, d.last_sample)) {
+    g_cond_params = nullptr;
+    g_cond_request = cond;
+    const bool drawn = same && ResolveDepth(source, &d, src, d.last_dest_x, d.last_dest_y, words, d.last_sample);
+    g_cond_request = false;
+    if (drawn) {
       d.words_current = words;
       tw2de::renut_gpu::CountHandOver(3);
+      if (g_cond_params) {
+        g_cond_copies.push_back({&d, g_cond_params, State().list_generation, true});
+        d.cond_copy_open = true;
+        ++g_cond_depth_stats[0];
+      }
+      g_cond_params = nullptr;
       return true;
     }
+    g_cond_params = nullptr;
     tw2de::renut_gpu::CountHandOver(5);
     return false;
   }
@@ -13031,6 +13193,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
     return false;
   }
   UnhandLocked(*d);  // what it held is overwritten
+  CondCopyDropLocked(*d);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): its own content too, unread since its copy
   d->held_current = false;
   d->handed_from = s;
   d->handed_generation = s->generation;
@@ -13238,6 +13401,11 @@ void LookAheadReportLocked() {
   if (++frames < 300)
     return;
   frames = 0;
+  if ((g_cond_stats[0] || g_cond_depth_stats[0]) && REXCVAR_GET(log_diagnostics))  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy)
+    RGPU_INFO("[lazy copies] 300 frames: colour {} made, {} kept (read, or sent to the GPU first), {} left out; depth {} made, {} kept, {} left out",
+              g_cond_stats[0], g_cond_stats[1], g_cond_stats[2], g_cond_depth_stats[0], g_cond_depth_stats[1], g_cond_depth_stats[2]);
+  for (int i = 0; i < 3; ++i)
+    g_cond_stats[i] = g_cond_depth_stats[i] = 0;
   if (!g_la.asked && !g_la.tag_misses)
     return;
   if (REXCVAR_GET(log_diagnostics) || g_la.used_dead || g_la.uncovered || g_la.tag_misses)
@@ -13277,7 +13445,9 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
     }
     if (LookAheadDeadLocked(d))  // TW2 (2026-11-14, tw2de_lookahead)
       continue;
+    g_cond_arm = true;  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy)
     MaterialiseLocked(d, false);
+    g_cond_arm = false;
   }
 }
 
@@ -13460,6 +13630,7 @@ bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const plume::Re
     return false;
   }
   UnhandLocked(*d);  // what it held is overwritten
+  CondCopyDropLocked(*d);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): its own content too, unread since its copy
   d->held_current = false;
   d->handed_from = s;
   d->handed_generation = s->generation;
@@ -13482,11 +13653,18 @@ bool ColourMaterialiseLocked(HostTexture &d) {
   g_colour_mat_why = 0;
   const plume::RenderRect rect(0, 0, int32_t(d.alloc_width), int32_t(d.alloc_height));
   bool ok = false;
+  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): a copy before a draw's write is drawn conditionally; an open one before it is
+  // overwritten by this one.
+  CondCopyDropLocked(d);
+  const bool cond = g_cond_arm && LazyCopyOn();
+  g_cond_params = nullptr;
   if (HostSurface *source = d.handed_from) {
     const bool same = source->texture && source->generation == d.handed_generation &&
                       source->writes == d.handed_writes;
     UnhandLocked(d);
+    g_cond_request = cond;
     ok = same && DrawResolveCopy(source, &d, rect, 0, 0, -1, 0);
+    g_cond_request = false;
   } else if (d.held && d.held_current) {
     d.held_current = false;
     // The taken image as the target it was taken from, for DrawResolveCopy: at its host size, scale 1.
@@ -13509,6 +13687,12 @@ bool ColourMaterialiseLocked(HostTexture &d) {
   if (ok) {
     TransitionTextureLocked(&d, plume::RenderTextureLayout::SHADER_READ);
     ++g_colour_ho_stats[4];
+    if (g_cond_params) {  // open from here
+      g_cond_copies.push_back({&d, g_cond_params, State().list_generation});
+      d.cond_copy_open = true;
+      ++g_cond_stats[0];
+    }
+    g_cond_params = nullptr;
   } else {
     d.resolve_signature = 0;  // its texture does not hold what the resolve would have written
     ++g_colour_ho_stats[5];
@@ -14027,7 +14211,9 @@ void ColourHandOverDrawStartLocked(const GuestDevice &device, const DrawCall &ca
                 u32(call.primitive), call.count, why);
     }
     g_colour_mat_why = 10 + why;
+    g_cond_arm = true;  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy)
     ColourHandOverBeforeWriteLocked(c, 0);
+    g_cond_arm = false;
   }
 }
 
@@ -14230,7 +14416,15 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   push.sampler_index = kPointClampSamplerSlot;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   OcclusionQueriesExcludeBeginLocked();  // TW2 (2026-11-27): not counted by an open query
-  cmd->drawInstanced(3, 1, 0, 0);
+  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): conditional when asked (ColourMaterialiseLocked), the same draw.
+  uint32_t *cond = g_cond_request && !one_sample && !cube ? CondParamsLocked() : nullptr;
+#if defined(PLUME_DEKO3D)
+  if (cond)
+    plume::Deko3DDrawInstancedIndirect(cmd, CondParamsGpuLocked(cond));
+  else
+#endif
+    cmd->drawInstanced(3, 1, 0, 0);
+  g_cond_params = cond;
   OcclusionQueriesExcludeEndLocked();
   if (!one_sample)
     tw2de::renut_gpu::CountDrawnResolve();
@@ -14696,7 +14890,13 @@ int DepthHandOverMaterialiseLocked(HostTexture &d) {
   return MaterialiseLocked(d, false) ? (held ? 2 : 1) : (held ? 4 : 3);
 }
 
+// tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): CondCopy's entry points from textures.cpp and backend/video.cpp.
+void CondCopyNeedLocked(HostTexture &d) { CondCopyNeedImpl(d); }
+void CondCopyBeforeSubmitLocked(bool all) { CondCopyBeforeSubmitImpl(all); }
+void CondCopySlotFreeLocked(uint32_t slot) { CondCopySlotFreeImpl(slot); }
+
 void DepthHandOverForgetLocked(HostTexture &d) {
+  CondCopyDropLocked(d);  // the texture goes, its copy unread
   for (ColourTwin &twin : g_colour_twins)  // TW2 (2026-11-14, tw2de_colour_handover_part)
     if (twin.holder == &d)
       twin = {};
@@ -15522,6 +15722,8 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;
+  if (texture->cond_copy_open)
+    CondCopyNeedLocked(*texture);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): shown
   image.texture = texture->texture.get();
   image.layout = &texture->layout;
   image.descriptor = texture->slot;

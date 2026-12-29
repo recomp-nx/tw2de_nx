@@ -103,7 +103,8 @@ struct DrawMesh {
 // A draw from its state object, made at once on the thread that draws, 'device_state' the D3DDevice as it is. False: there is none it can be
 // made from, nothing was recorded (DrawStateLocked draws it and makes one). Repeat: the state is the native draw's right before it.
 bool NativeStateOn();
-void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh);
+// live: the state is the device itself, not a copy of it (the name made last may be taken).
+void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh, bool live = false);
 bool NativeDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants);
 bool NativeRepeatDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants);
 

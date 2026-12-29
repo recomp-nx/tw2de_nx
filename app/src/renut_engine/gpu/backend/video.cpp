@@ -3,6 +3,7 @@
  * @brief   Device creation, bindless tables, resource retirement and command
  *          list management for the native renderer.
  */
+#include "renut_engine/gpu/render/textures.h"  // CondCopyBeforeSubmitLocked
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
 #include "renut_engine/gpu/backend/video.h"
 
@@ -888,6 +889,7 @@ void SubmitAndWaitLocked(VideoState &s) {
   const plume::RenderCommandList *lists[] = {s.pending_list ? s.pending_list : current, current};
   const uint32_t count = s.pending_list ? 2 : 1;
   s.pending_list = nullptr;
+  CondCopyBeforeSubmitLocked(true);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy)
   s.queue->executeCommandLists(lists, count, nullptr, 0, nullptr, 0, s.fences[cur].get());
   s.frame_draws_sent = s.frame_draws;  // tw2de (2026-11-05, progressive submit): all of the frame so far
   s.frame_pieces += count;
@@ -926,6 +928,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     s.pending_list = nullptr;
     plume::RenderCommandSemaphore *waits[] = {wait};
     plume::RenderCommandSemaphore *signals[] = {signal};
+    CondCopyBeforeSubmitLocked(true);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy)
     s.queue->executeCommandLists(lists, count, wait ? waits : nullptr, wait ? 1 : 0,
                                  signal ? signals : nullptr, signal ? 1 : 0,
                                  s.fences[cur].get());
@@ -952,6 +955,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   // Record into the other slot next; the GPU keeps working on this one.
   s.frame = (cur + 1) % kFramesInFlight;
   rtw::Timed(rtw::kWaitSlot, [&] { WaitSlotLocked(s, s.frame); });  // tw2de (2026-11-05, [rtwork])
+  CondCopySlotFreeLocked(s.frame);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): its draw parameters are read
 #if defined(PLUME_DEKO3D)
   g_trim.kick_submits[s.frame] = 0;  // tw2de (2026-10-20, tw2de_deko3d_latency_trim): the slot's new frame
   g_trim.last_kick[s.frame] = {};
@@ -1189,6 +1193,7 @@ void Video::KickLocked() {
       fence = f.get();
     }
 #endif
+    CondCopyBeforeSubmitLocked(false);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): the lists before the open one
     s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
 #if defined(PLUME_DEKO3D)
     if (fence) {
@@ -1250,6 +1255,7 @@ void Video::KickLocked() {
     }
     const plume::RenderCommandList *lists[] = {s.pending_list};
     CleanPendingExportsForGpuLocked();  // tw2de (2026-10-30, tw2de_memexport_zero_copy): the windows' CPU lines
+    CondCopyBeforeSubmitLocked(false);  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): the lists before the open one
     s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
     if (fence) {
       t.last_kick[cur] = plume::Deko3DCopyFence(fence);

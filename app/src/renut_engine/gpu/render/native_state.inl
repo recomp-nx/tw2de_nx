@@ -28,7 +28,7 @@ struct NativeTargets {
   uint64_t surface_epoch = 0, framebuffer_epoch = 0, version = 0;
   u32 tiles = 0, predication = 0;
   float drs = 0.0f, factor = 0.0f, step = 0.0f;
-  bool ok = false;
+  bool ok = false, phase = false;  // phase: of the output phase (NativeOutputPhase)
 };
 std::vector<std::unique_ptr<NativeTargets>> g_native_targets;  // a few (each pass's)
 
@@ -344,7 +344,7 @@ void NativeStateNote(uint64_t name, uint64_t base, bool plain, const GuestDevice
 
 struct NativeDrawStats {
   uint64_t draws = 0, drawn = 0, repeated = 0, dropped = 0, whole = 0, fresh_targets = 0, fresh_textures = 0, fresh_pipeline = 0, derived = 0,
-           siblings = 0, prepared = 0, taken_over = 0, follows = 0, fresh_why[5] = {};
+           siblings = 0, prepared = 0, taken_over = 0, follows = 0, same_name = 0, same_words = 0, fresh_why[5] = {};
   uint64_t refused[20] = {};
 };
 NativeDrawStats g_native_draws;
@@ -353,6 +353,7 @@ void NativeDrawReport() {
   if ((++st.draws & 0x3FFFF) != 0)
     return;
   if (REXCVAR_GET(log_native_draws)) {
+    RGPU_INFO("[native draw] {:.1f}% with the name of the draw before or its textures' changed slots alone ({:.1f}%), its words not looked at", 100.0 * double(st.same_name) / double(st.draws), 100.0 * double(st.same_words) / double(st.draws));
     std::string t;
     for (u32 i = 1; i < 20; ++i)
       if (st.refused[i])
@@ -403,15 +404,32 @@ inline void NativeTextureUse(const BindEffects &fx) {
 }
 
 // By what the surfaces are (as the states' names, and as GetHostSurfaceLocked's key): where they are changes with every pass.
+// tw2de (2026-12-29): the output phase (with dynamic resolution or a 1080p output: after the picture's copy, the interface drawn at the output's size).
+// The same surfaces are other images in it: a draw's name and its targets' record are kept apart for it.
+inline bool NativeOutputPhase() { return g_output_copied_frame == TextureFrameLocked(); }
+// A target the whole way would promote to the output's size at this draw (DrawStateLocked: once; from then on it is the output's).
+inline bool NativePromotes(const Targets &t) {
+  if (!OutputPromotionOn())
+    return false;
+  const auto would = [](const HostSurface *s) {
+    return s && !((s->info_word >> 16) & 3) && ScenesVariant(s) && SceneSized(d3d::SurfaceWidth(s->size_word), d3d::SurfaceHeight(s->size_word));
+  };
+  bool any = would(t.depth);
+  for (u32 i = 0; i < t.color_count; ++i)
+    any |= would(t.colors[i]);
+  return any;
+}
 NativeTargets *NativeTargetsFor(const GuestDevice &device) {
+  const bool phase = NativeOutputPhase();
   u32 desc[d3d::kMaxRenderTargets + 1][4];
   for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i)
     SurfaceDescWords(device.Target(i), desc[i]);
   for (const auto &s : g_native_targets)
-    if (std::memcmp(s->desc, desc, sizeof(desc)) == 0)
+    if (s->phase == phase && std::memcmp(s->desc, desc, sizeof(desc)) == 0)
       return s.get();
   g_native_targets.push_back(std::make_unique<NativeTargets>());
   std::memcpy(g_native_targets.back()->desc, desc, sizeof(desc));
+  g_native_targets.back()->phase = phase;
   return g_native_targets.back().get();
 }
 bool NativeTargetsHold(const NativeTargets &s) {
@@ -639,17 +657,15 @@ inline bool NativeGeometry(const NativeState &o, const GuestDevice &device, cons
 
 // The mesh and the draw call, all else bound.
 bool NativeMesh(NativeState &o, const GuestDevice &device, const DrawCall &call, const Geometry &geometry,
-                plume::RenderCommandList *cmd, const PreparedMesh *mesh) {
+                plume::RenderCommandList *cmd, const PreparedMesh *mesh, bool repeats = false) {
   if (mesh) {
-    g_bound_streams_hash = 1469598103934665603ull;
-    BindHashed(cmd, plume::RenderVertexBufferView(mesh->stream->copy.Ref(), mesh->stream->bytes),
-               plume::RenderInputSlot(0, mesh->host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA));
+    // (its stream, its indices and the draw in one call: below)
     SetVertexBuffer(cmd, plume::RenderVertexBufferView(g_bound.zero_stream.ref, kZeroStreamSize), plume::RenderInputSlot(kZeroStreamSlot, 0));
   } else {
     GpuStreams gpu_streams;  // none: no export is pending
     if (!BindStreams(device, call, *o.vs, call.native_strides, o.declaration->layout, o.declaration->layout_hash, geometry, gpu_streams))
       return false;
-    if (call.native_source == 1)
+    if (call.native_source == 1 && !call.up_vertices)
       NoteVbDeclarationLocked(device, o.declaration, device.Declaration());  // (for draws without one; a prepared mesh has been here)
     PreparedMeshNote(o, call);
   }
@@ -662,7 +678,11 @@ bool NativeMesh(NativeState &o, const GuestDevice &device, const DrawCall &call,
   if (o.stencil_used)
     o.targets.depth->stencil_used = true;
   Video::NoteDrawLocked();
-  if (geometry.indexed) {
+  if (mesh && geometry.indexed) {
+    plume::Deko3DDrawMesh(cmd, {plume::RenderVertexBufferView(mesh->stream->copy.Ref(), mesh->stream->bytes), geometry.index_view, geometry.index_count,
+                                geometry.instance_count, u32(repeats)});
+    g_bound.streams[0].set = g_bound.index_set = false;  // (what it compares with is the list's own)
+  } else if (geometry.indexed) {
     SetIndexBuffer(cmd, geometry.index_view);
     cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, 0, 0, 0);
   } else {
@@ -676,8 +696,7 @@ bool NativeMesh(NativeState &o, const GuestDevice &device, const DrawCall &call,
 bool NativeRepeatLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants, bool &drawn) {
   NativeLast &l = g_native_last;
   const uint64_t serial = render_thread::ItemSerial();
-  if (!call.native_name || call.native_name != l.name || serial != l.serial + 1 || call.up_vertices || call.up_indices ||
-      call.tessellation || !State().list_open)
+  if (!call.native_name || call.native_name != l.name || serial != l.serial + 1 || call.tessellation || !State().list_open)
     return false;
   const GuestDevice device(device_state);
   if (!SameWords<8>(l.bools, &device.dev().m_Constants.VertexShaderB[0]))
@@ -705,7 +724,8 @@ bool NativeRepeatLocked(const u8 *device_state, const DrawCall &call, const Repl
     o.sc.tessellation[3] = geometry.first_vertex, NativeCheckShared(o);
   if (DiagCountsOn())
     tw2de::renut_gpu::CountDrawKind(o.kind[0], o.kind[1], o.kind[2], o.kind[3]);
-  if (!NativeMesh(o, device, call, geometry, cmd, mesh))
+  // repeats: nothing was recorded since the last draw but the constants above.
+  if (!NativeMesh(o, device, call, geometry, cmd, mesh, mesh && geometry.indexed))
     return true;
   drawn = true;
   l.serial = serial;
@@ -884,8 +904,7 @@ bool NativeReadsScene(const NativeState &o, const GuestDevice &device) {
 bool NativeSiblingLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants, bool &drawn) {
   NativeLast &l = g_native_last;
   const uint64_t serial = render_thread::ItemSerial();
-  if (!call.native_name || !call.native_base || call.native_base != l.base || serial != l.serial + 1 || call.up_vertices || call.up_indices ||
-      call.tessellation || !State().list_open)
+  if (!call.native_name || !call.native_base || call.native_base != l.base || serial != l.serial + 1 || call.tessellation || !State().list_open)
     return false;
   const GuestDevice device(device_state);
   if (!SameWords<8>(l.bools, &device.dev().m_Constants.VertexShaderB[0]))
@@ -1018,7 +1037,7 @@ int NativeStateDrawLocked(const u8 *device_state, const DrawCall &call, const Re
   __builtin_prefetch(&o.targets);
   __builtin_prefetch(&o.viewport);
   PreparedMeshAhead(call);
-  if (call.tessellation || call.up_vertices || call.up_indices || !call.native_declaration)
+  if (call.tessellation || !call.native_declaration)
     return -3;
   const uint64_t frame = TextureFrameLocked();
   // Right behind a native draw: nothing was done between, so what is not of the state itself is as that one found it.
@@ -1028,8 +1047,6 @@ int NativeStateDrawLocked(const u8 *device_state, const DrawCall &call, const Re
   if (!follows) {
   if (!NativePlainModesLocked() || g_dump.probe_target || !g_dump.pending.empty() || !tw2de::renut_gpu::PushPointOnly())
     return -4;
-  if (OutputPromotionOn() && g_output_copied_frame == frame)
-    return -5;
   if (call.native_source == 6 && !g_output_phase && tw2de::RenderHeight() != 720 && EarlyUpscaleOn())
     return -5;  // (the GUI's first draw begins the output phase)
   if (AnyPendingExports() || g_colour_take_pending_count || PendingMipsLocked())
@@ -1073,7 +1090,10 @@ int NativeStateDrawLocked(const u8 *device_state, const DrawCall &call, const Re
     ++g_native_draws.fresh_targets;
   }
   const Targets &targets = o.targets;
-  if (targets.depth && targets.depth->handed)
+  if (NativeOutputPhase() && NativePromotes(targets))
+    return -5;
+  // tw2de (2026-12-28): a draw that only reads the depth leaves the hand-over as it is (BindTargets binds the image for reading).
+  if (targets.depth && targets.depth->handed && !o.depth_readonly)
     return -11;
   for (u32 i = 0; i < targets.color_count; ++i)
     if (targets.colors[i]->handed)
@@ -1274,19 +1294,79 @@ static void NativeDeclarationOf(const GuestDevice &device, ShaderRecord &vs, Dra
 // The name of the state the game set, from its own words: all of it that a draw's object is made of (what else changes one is looked at by
 // NativeStateDrawLocked). Of the textures only the slots the two shaders sample. The words are compared with those of the draw before: only what is
 // another is hashed again.
-void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh) {
+void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh, bool live) {
   call.native_name = call.native_base = 0;
   call.mesh = nullptr;
   const GuestDevice device(device_state);
-  if (!device.valid() || call.up_vertices || call.up_indices || call.tessellation)
+  if (!device.valid() || call.tessellation)
     return;
+  // tw2de (2026-12-28): a draw with its vertices given along (Draw*VerticesUP, Begin*Vertices) has a name too, its stride in it: its mesh goes the way
+  // every draw's does (NativeGeometry, NativeMesh), the state is prepared.
+  const u32 given = call.up_vertices ? call.up_stride | 0x80000000u : 0u;
+  const u32 kind = given | (NativeOutputPhase() ? 0x40000000u : 0u);  // (2026-12-29)
+  // tw2de (2026-12-28): the name made last, while our setters have changed nothing (cpu/tw2de_native_setters.h g_state_changes): the words not looked at.
+  struct Made {
+    const u8 *device = nullptr;
+    u32 changes = 0, primitive = 0, given = 0, slots = 0;
+    uint64_t name = 0, base = 0, textures = 0;
+    const VertexDeclarationRecord *declaration = nullptr;
+  };
+  static Made made;
+  const auto mesh_of = [&] {
+    if (!call.indexed || given)
+      return;
+    mesh.declaration = u32(reinterpret_cast<uintptr_t>(call.native_declaration) >> 4);
+    mesh.index_buffer = device.Indices();
+    mesh.stream0_words[0] = device.VertexFetchWord(95, 0), mesh.stream0_words[1] = device.VertexFetchWord(95, 1);
+    mesh.stream0_stride = call.native_strides ? call.native_strides[0] : u32(device.U8(d3d::kDeviceOffsetStreamStrides)) * 4;
+    mesh.stream0_buffer = device.U32(d3d::kDeviceOffsetStreamSources);
+    call.mesh = &mesh;
+  };
+  struct Slot {
+    u32 fetch[6], texture, slot;
+  };
+  static Slot held[d3d::kTextureFetchSlots] = {};
+  static uint64_t hashes[d3d::kTextureFetchSlots] = {};
+  if constexpr (!TW2DE_OLD_RENDER_PATH) {
+    if (live && made.device == device_state && made.given == kind && made.changes == tw2de::native::g_state_changes && made.primitive == u32(call.primitive)) {
+      // (2026-12-29) Of the textures only the slots that changed.
+      if (const u32 changed = tw2de::native::g_texture_changes & made.slots) {
+        const d3d::Device &dev = device.dev();
+        for (u32 left = changed; left; left &= left - 1) {
+          const u32 r = u32(std::countr_zero(left));
+          Slot s;
+          std::memcpy(s.fetch, &dev.m_Constants.TextureFetch[r], sizeof(s.fetch));
+          s.texture = device.Texture(r), s.slot = r + 1;
+          if (!SameWords<8>(&s, &held[r])) {
+            made.textures -= hashes[r];
+            held[r] = s;
+            hashes[r] = XXH3_64bits(&s, sizeof(s));
+            made.textures += hashes[r];
+          }
+        }
+        tw2de::native::g_texture_changes &= ~made.slots;
+        made.name = (made.base ^ (made.textures * 0x9E3779B97F4A7C15ull)) | 1u;
+        ++g_native_draws.same_words;
+      }
+      call.native_declaration = made.declaration;
+      call.native_source = 1;
+      call.native_name = made.name, call.native_base = made.base;
+      mesh_of();
+      ++g_native_draws.same_name;
+      if (!NativeCheckOn()) [[likely]]
+        return;
+    } else {
+      made.device = nullptr;
+    }
+  }
+  const uint64_t remembered = made.device ? made.name : 0;  // (tw2de_native_draw_check: it has to be the one made below)
   const u32 vs_va = device.VertexShader(), ps_va = device.PixelShader();
   ShaderRecord *vs = FindShaderLocked(vs_va, RecordKind::VertexShader);
   const ShaderRecord *ps = FindShaderLocked(ps_va, RecordKind::PixelShader);
   if (!vs || !vs->entry || (ps && !ps->entry))
     return;
   NativeDeclarationOf(device, *vs, call);
-  if (!call.native_declaration)
+  if (!call.native_declaration || (given && call.native_source != 1))
     return;
   const u32 slots = (vs->entry->textureFetchMask | (ps ? ps->entry->textureFetchMask : 0u)) & ((1u << d3d::kTextureFetchSlots) - 1u);
   const d3d::Device &dev = device.dev();
@@ -1316,7 +1396,7 @@ void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh) 
   w.misc[0] = device.U32(0x2A50), w.misc[1] = device.U32(0x2A54);  // the depth bias
   w.misc[2] = device.U32(0x2A00), w.misc[3] = device.U32(0x29C0);  // the samples' mask, the half pixel
   std::memcpy(&w.misc[4], dev.m_TessellatorPacket, 8);             // the points' sizes
-  w.misc[6] = device.U32(d3d::kDeviceOffsetPredication), w.misc[7] = 0;
+  w.misc[6] = device.U32(d3d::kDeviceOffsetPredication), w.misc[7] = kind;
   for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i)
     SurfaceDescWords(device.Target(i), w.targets[i]);
   static_assert(offsetof(d3d::ValuesPacket, VportZOffset) + 4 - offsetof(d3d::ValuesPacket, ColorMask) == sizeof(w.values));
@@ -1326,11 +1406,6 @@ void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh) 
     last = w;
     base = XXH3_64bits(&w, sizeof(w)) | 1u;
   }
-  struct Slot {
-    u32 fetch[6], texture, slot;
-  };
-  static Slot held[d3d::kTextureFetchSlots] = {};
-  static uint64_t hashes[d3d::kTextureFetchSlots] = {};
   uint64_t textures = 0;
   for (u32 left = slots; left; left &= left - 1) {
     const u32 r = u32(std::countr_zero(left));
@@ -1345,14 +1420,16 @@ void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh) 
   }
   call.native_base = base;
   call.native_name = (base ^ (textures * 0x9E3779B97F4A7C15ull)) | 1u;
-  if (call.indexed) {
-    mesh.declaration = u32(reinterpret_cast<uintptr_t>(call.native_declaration) >> 4);
-    mesh.index_buffer = device.Indices();
-    mesh.stream0_words[0] = device.VertexFetchWord(95, 0), mesh.stream0_words[1] = device.VertexFetchWord(95, 1);
-    mesh.stream0_stride = call.native_strides ? call.native_strides[0] : u32(device.U8(d3d::kDeviceOffsetStreamStrides)) * 4;
-    mesh.stream0_buffer = device.U32(d3d::kDeviceOffsetStreamSources);
-    call.mesh = &mesh;
+  mesh_of();
+  if (remembered && remembered != call.native_name) [[unlikely]] {
+    static uint32_t wrong = 0;
+    if (wrong++ < 24)
+      RGPU_WARN("[native check] a remembered name is not the draw's: vs {:016X} ps {:016X}, base {}", vs->hash, ps ? ps->hash : 0, made.base == base);
   }
+  if (live)
+    tw2de::native::g_texture_changes &= ~slots;  // (looked at above)
+  if (!TW2DE_OLD_RENDER_PATH && live && call.native_source == 1 && (ps || !ps_va))
+    made = {device_state, tw2de::native::g_state_changes, u32(call.primitive), kind, slots, call.native_name, call.native_base, textures, call.native_declaration};
 }
 
 bool NativeRepeatDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants) {
@@ -1382,7 +1459,7 @@ bool NativeDrawLocked(const u8 *device_state, const DrawCall &call, const Replay
 }
 #else
 bool NativeStateOn() { return false; }
-void NativeNameOfLocked(const u8 *, DrawCall &, DrawMesh &) {}
+void NativeNameOfLocked(const u8 *, DrawCall &, DrawMesh &, bool) {}
 bool NativeDrawLocked(const u8 *, const DrawCall &, const ReplayConstants &) { return false; }
 bool NativeRepeatDrawLocked(const u8 *, const DrawCall &, const ReplayConstants &) { return false; }
 #endif  // PLUME_DEKO3D

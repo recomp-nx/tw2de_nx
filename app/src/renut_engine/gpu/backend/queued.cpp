@@ -507,7 +507,7 @@ uint64_t g_chain_seq = 0;
 
 bool DeltasOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
-  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas); });
+  return !render_thread::Direct() && tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas); });
 }
 bool ChainConstantsOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
@@ -860,6 +860,46 @@ void PrefetchDeltaLines(u32 device_va) {
   }
 }
 
+// tw2de (2026-12-28, from FNXF XIII-LR's and mf2_nx's of 2026-12-26/27): the draw itself, on the thread that makes it, from the state as our setters left it
+// (cpu/tw2de_native_device.cpp): no copy of it, no queue. From its state object (render/native_state.inl), or the whole way, which makes one. False:
+// inside the renderer's own work already (the draw is queued).
+static bool DirectDraw(u32 device_va, const DrawCall &given) {
+  auto *device = GuestPtr<d3d::Device>(device_va);
+  if (!device)
+    return true;
+  const auto *bytes = reinterpret_cast<const u8 *>(device);
+  DrawCall call = given;
+  const render_thread::DirectScope renderer;
+  if (!renderer.Entered())
+    return false;
+  static const d3d::Device *drawn_with = nullptr;  // the constants on the GPU are this device's
+  if (drawn_with != device) {
+    drawn_with = device;
+    g_chain_id = (uint64_t(1) << 63) | ++g_chain_count;
+    g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
+  }
+  g_chain_vs_dirty |= uint64_t(device->m_Pending[0]);
+  g_chain_ps_dirty |= uint64_t(device->m_Pending[1]);
+  for (auto &mask : device->m_Pending)
+    mask = 0;
+  const ReplayConstants live{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty, g_chain_id};
+  tw2de::renut_gpu::CountDrawSource(0);
+  DrawMesh mesh;
+  NativeNameOfLocked(bytes, call, mesh, true);
+  if (call.native_name && NativeStateOn() && (NativeRepeatDrawLocked(bytes, call, live) || NativeDrawLocked(bytes, call, live)))
+    return true;
+  SurfaceSnapshot now;
+  SnapSurfaces(bytes, now);
+  const ScopedSurfaces surfaces(now);
+  NextChainSeq();  // (it follows no draw: nothing of the one before is taken over)
+  g_chain_hint.seq = NextChainSeq();
+  g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);
+  DrawStateLocked(bytes, call, &live);
+  g_chain_hint = {};
+  g_chain_seq = 0;
+  return true;
+}
+
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   static std::atomic<int8_t> prefetch_on{-1};  // tw2de (2026-12-16): tw2de_once.h
   const bool prefetch_deltas = tw2de::OnceFlag(prefetch_on, [] { return REXCVAR_GET(tw2de_renut_delta_prefetch); });
@@ -867,6 +907,8 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
     PrefetchDeltaLines(device_va);
   FlushDeferredVertices(device_va);
   RunReadyCallbacks();
+  if (render_thread::Direct() && DirectDraw(device_va, call))
+    return;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas): made and queued under the chain's lock.
   std::unique_lock<std::mutex> chain;
   if (DeltasOn())
@@ -967,6 +1009,15 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  if (render_thread::Direct()) {  // tw2de (2026-12-28): at once, no copy of the device
+    if (const render_thread::DirectScope renderer; renderer.Entered()) {
+      SurfaceSnapshot now;
+      SnapSurfaces(device, now);
+      const ScopedSurfaces surfaces(now);
+      ClearStateLocked(device, flags, rect, color, depth, stencil);
+      return;
+    }
+  }
   DrawCapture *args = g_capture_pool.Take();  // tw2de (2026-10-19): pooled, see DrawCapture
   args->state.assign(device, device + d3d::kDeviceSnapshotSize);
   SnapSurfaces(device, args->surfaces);  // tw2de
@@ -995,6 +1046,17 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  if (render_thread::Direct()) {  // tw2de (2026-12-28): at once, no copy of the device
+    if (const render_thread::DirectScope renderer; renderer.Entered()) {
+      SurfaceSnapshot now;
+      SnapSurfaces(device, now);
+      const ScopedSurfaces surfaces(now);
+      const auto *header = GuestPtr<const d3d::BaseTexture>(dest_texture_va);
+      ResolveStateLocked(device, flags, source_rect, dest_texture_va, header ? &header->Format : nullptr, dest_x, dest_y, dest_level, dest_slice,
+                         clear_color, clear_depth, clear_stencil);
+      return;
+    }
+  }
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
   DrawCapture *args = g_capture_pool.Take();  // tw2de (2026-10-19): pooled, see DrawCapture

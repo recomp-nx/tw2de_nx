@@ -643,3 +643,15 @@ struct alignas(0x40) PPCContext {
     fpscr.restoreGuestBits(saved_fpscr.csr);
   }
 };
+
+// tw2de (2026-12-28, from mf2_nx): dcbt / dcbtst (the code generator's dcbt_prefetch option writes REX_PREFETCH): the host's prefetch of that 128-byte
+// block, its two 64-byte lines. A hint: no value changes. Used in generated functions (base, REX_RAW_ADDR).
+#ifndef REX_PREFETCH
+#define REX_PREFETCH(x, write)                                                                       \
+  do {                                                                                               \
+    const uint32_t rex_prefetch_ea_ = (uint32_t)(x) & ~(uint32_t)127;                                \
+    const unsigned char *rex_prefetch_p_ = (const unsigned char *)REX_RAW_ADDR(rex_prefetch_ea_);    \
+    __builtin_prefetch(rex_prefetch_p_, (write));                                                    \
+    __builtin_prefetch(rex_prefetch_p_ + 64, (write));                                               \
+  } while (0)
+#endif

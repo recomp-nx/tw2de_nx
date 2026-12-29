@@ -17,6 +17,8 @@
  */
 #pragma once
 
+#include "tw2de_render_path.h"
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -48,6 +50,24 @@ void QueueTagged(const void *tag, const void *prefetch0, const void *prefetch1, 
                  std::function<void()> work);
 // Render thread only: the tag of the item being run (nullptr: it has none), and of the item 'ahead' positions after
 // it (false: not queued yet; a queued item without a tag gives nullptr).
+// tw2de (2026-12-28, from FNXF XIII-LR's of 2026-12-27; a part of Direct3D's drawing replaced, NOTES.md "D3D job"): no thread of its own: the
+// renderer's work runs on the thread that asks for it, at once. One thread at a time (whoever holds the renderer); a thread that finds it taken leaves
+// its item for the holder, which runs it before it lets go, so nothing waits here with a lock of its own held. Work asked for by running work comes
+// after it, as in the queue. (The look-ahead sees nothing ahead then: a copy it cannot prove dead is made.)
+constexpr bool Direct() { return !TW2DE_OLD_RENDER_PATH; }
+// The renderer for one draw of the calling thread: waits for whoever has it, runs what was left before, takes State().mutex. 'Entered' false: the
+// caller is inside the renderer's work already (queue the draw instead).
+class DirectScope {
+public:
+  DirectScope();
+  ~DirectScope();
+  bool Entered() const { return entered_; }
+  DirectScope(const DirectScope &) = delete;
+  DirectScope &operator=(const DirectScope &) = delete;
+
+private:
+  bool entered_;
+};
 const void *CurrentTag();
 bool PeekTag(uint64_t ahead, const void **tag);
 

@@ -2180,6 +2180,12 @@ bool ReadOnlyLayout(plume::RenderTextureLayout layout) {
 
 extern uint64_t g_layout_changes;  // surfaces.cpp
 void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
+  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): a read of a texture whose copy is still open keeps the copy (every GPU read of a
+  // texture's own image comes through here first, the layout unchanged or not).
+  if (texture && texture->cond_copy_open && layout != plume::RenderTextureLayout::COLOR_WRITE &&
+      layout != plume::RenderTextureLayout::DEPTH_WRITE && layout != plume::RenderTextureLayout::COPY_DEST &&
+      layout != plume::RenderTextureLayout::RESOLVE_DEST)
+    CondCopyNeedLocked(*texture);
   if (!texture || !texture->texture || texture->layout == layout)
     return;
   ++g_layout_changes;

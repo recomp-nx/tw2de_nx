@@ -34,7 +34,7 @@ namespace os::switch_cpu_profiler
     // the game thread. The samples inside a slow frame go to the "main in slow frames" part of the next report.
     void SetSlowFrameThreshold(uint32_t milliseconds);
     // tw2de (2026-10-25, tw2de_profile_inclusive): the main thread's call chains, by caller ("inclusive main").
-    void SetInclusive(bool on);
+    void SetInclusive(bool on); void SetCopies(bool on);  // tw2de (2026-12-29, tw2de_profile_copies)
     // tw2de (2026-10-24): the calling thread (the renderer's render thread) is sampled through the same slow frames as
     // the game thread, every sample running or waiting, and reported as "thread <name> in slow frames".
     void MarkSlowFrameCompanion(const char* name);

@@ -27,6 +27,7 @@
 
 #include <rex/hook.h>
 
+#include "cpu/tw2de_native_setters.h"  // tw2de (2026-12-28): StateChanged
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
@@ -1742,6 +1743,7 @@ u32 AddRefResource(u32 resource) {
 REX_EXTERN(__imp__sub_82D0D8C8);  // The game's D3DResource_Destroy
 namespace {
 void FnxfXiiiLrResourceDestroy_hook(u32 resource) {
+  tw2de::native::StateChanged();
   RecordKind kind;
   if (records::Lookup(resource, &kind)) {
     D3DResource_Destroy_hook(resource);
@@ -1753,6 +1755,7 @@ void FnxfXiiiLrResourceDestroy_hook(u32 resource) {
     ReleaseHostSurfaceLocked(resource);
     ReleaseHostTextureLocked(resource);
     ReleaseGuestShaderLocked(resource);
+    tw2de::native::StateChanged();
   });
   rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0D8C8, resource);
 }

@@ -197,6 +197,14 @@ namespace
         return (previous & 0xFC000000u) == 0x94000000u || (previous & 0xFFFFFC1Fu) == 0xD63F0000u;
     }
 
+    // tw2de (2026-12-29, tw2de_profile_copies, off).
+    bool g_copiesOn = false;
+    bool InCopy(uint64_t pc)
+    {
+        const uint64_t copy = reinterpret_cast<uint64_t>(&memmove), compare = reinterpret_cast<uint64_t>(&memcmp);
+        return pc - copy < 576 || pc - compare < 256;
+    }
+
     // The thread is in a system call: Horizon reports a thread blocked in one with its PC at the SVC instruction
     // itself (round 9: the check only looked right after it, so no wait was ever attributed), and one stopped
     // on its way out right after it.
@@ -644,7 +652,12 @@ namespace
 
                 bool inSystemCall = false;
                 uint32_t callers[WAIT_CALLERS]{};
-                if (R_SUCCEEDED(result) && (InSystemCall(context.pc.x) || frameThread))
+                // tw2de (2026-12-29, tw2de_profile_copies): who called memmove / memcpy or memcmp (they call nothing: LR is their caller), in the
+                // report's list of system calls' callers.
+                const bool inCopy = R_SUCCEEDED(result) && g_copiesOn && InCopy(context.pc.x);
+                if (inCopy)
+                    StackCallers(context, callers, 3, stackCopy);
+                if (R_SUCCEEDED(result) && !inCopy && (InSystemCall(context.pc.x) || frameThread))
                 {
                     inSystemCall = InSystemCall(context.pc.x);
                     StackCallers(context, callers, WAIT_CALLERS, stackCopy);
@@ -684,7 +697,7 @@ namespace
                     {
                         AddSample(slot, context.pc.x);
                         thread.samples++;
-                        if (inSystemCall)
+                        if (inSystemCall || inCopy)
                         {
                             AddWaitSample(slot, callers);
                             thread.syscallSamples++;
@@ -936,6 +949,11 @@ void os::switch_cpu_profiler::MarkSlowFrameCompanion(const char* name)
     const Handle current = threadGetCurHandle();
     RegisterThread(current, name);
     g_companionThread.store(current, std::memory_order_relaxed);
+}
+
+void os::switch_cpu_profiler::SetCopies(bool on)
+{
+    g_copiesOn = on;
 }
 
 void os::switch_cpu_profiler::SetInclusive(bool on)
