@@ -445,6 +445,7 @@ namespace plume {
         // tw2de (2026-10-19, render-thread proposal 5, Deko3DSetSharedWords): the CPU's copy of the shared constants
         // the next draws read, when the renderer pushes them (its uniform buffer holds them only on the GPU's side).
         const uint8_t *sharedWords = nullptr;
+        std::unique_ptr<uint8_t[]> sharedCopy;  // tw2de (2026-12-29): the second thread's own of them (Deko3DCopySharedWords)
         uint32_t sharedWordsSize = 0;
         DkViewport viewports[16]{};
         uint32_t viewportCount = 0;
@@ -508,6 +509,11 @@ namespace plume {
         bool pendingBarrier = false;
         // tw2de (2026-10-19, render-thread proposal 13): per-draw counters of this list, added to the totals at end()
         // (no atomic read-modify-write per draw: the A57 has no LSE).
+        // tw2de (2026-12-29, Deko3DNextDrawRepeats): the pipeline of the last draw while its buffers and textures are still bound; and whether the next
+        // indexed draw has all of them the same.
+        DkBufExtents meshStream = {0, 0};  // tw2de (2026-12-30): what slot 0 holds, bound by Deko3DDrawMesh
+        const Deko3DGraphicsPipeline *drawnPipeline = nullptr;
+        bool nextRepeats = false;
         uint64_t statDraws = 0, statWindowDraws = 0;
         void emitBarrier(DkBarrier mode, uint32_t invalidate);
         void flushBarriers() {
@@ -525,6 +531,7 @@ namespace plume {
         // draws, dispatches, clears, image copies and resolves), which is what has to wait for the copies. Without a
         // Full first (the application asked for none before the run's first copy) nothing is held back.
         bool copyRunFenced = false;
+        void drawIndirect(uint64_t params);  // tw2de (2026-12-28, from mf2_nx): Deko3DDrawInstancedIndirect
         void beforeWork() {
             flushBarriers();
             copyRunFenced = false;
@@ -770,6 +777,41 @@ namespace plume {
     std::unique_ptr<RenderInterface> CreateDeko3DInterface();
 
     // tw2de: the blend constant on a deko3d command list (false when the list is not one).
+    // tw2de (2026-12-29, the user's idea): a list that only writes the calls down (tw2de_renut_record.cpp), for a second thread to make deko3d's commands
+    // from them. The functions here that take a list ask it first: `list` the one that writes, `to` what it does with them.
+    struct Deko3DRawBinds;
+    // tw2de (2026-12-30): a mesh of one stream and its indexed draw, one call and one command (four or five before).
+    struct Deko3DMesh {
+        RenderVertexBufferView stream;  // slot 0
+        RenderIndexBufferView indices;
+        uint32_t indexCount = 0, instanceCount = 0;
+        uint32_t repeats = 0;  // Deko3DNextDrawRepeats
+    };
+    void Deko3DDrawMesh(RenderCommandList *commandList, const Deko3DMesh &mesh);
+    // Where a list that is written down wants the bytes of a push (Deko3DPushUniform) put: made there, not copied. Null: not such a list.
+    void *Deko3DPushUniformSpace(RenderCommandList *commandList, uint64_t address, uint32_t uboSize, uint32_t offset, uint32_t size);
+    struct Deko3DWriter {
+        virtual void mesh(const Deko3DMesh &mesh) = 0;
+        virtual void *pushUniformSpace(uint64_t address, uint32_t uboSize, uint32_t offset, uint32_t size) = 0;
+        virtual void flushToMemory() = 0;
+        virtual void blendConstant(const float rgba[4]) = 0;
+        virtual void memExport(const RenderBuffer *buffer) = 0;
+        virtual void fetchData(uint64_t address, uint32_t size) = 0;
+        virtual void storage(uint32_t slot, uint64_t address, uint32_t size) = 0;
+        virtual void uniform(uint32_t slot, uint64_t address, uint32_t size) = 0;
+        virtual void nextRepeats() = 0;
+        virtual void pushUniform(uint64_t address, uint32_t uboSize, uint32_t offset, const void *data, uint32_t size) = 0;
+        virtual void sharedWords(const void *cpu, uint32_t size) = 0;
+        virtual void extraWriteMask(uint32_t mask) = 0;
+        virtual void dispatchRaw(const RenderPipeline *pipeline, const Deko3DRawBinds &binds, uint32_t x, uint32_t y, uint32_t z) = 0;
+        virtual void computeBarrier(bool light) = 0;
+        virtual void drawIndirect(uint64_t params) = 0;
+    };
+    struct Deko3DWritten {
+        RenderCommandList *list = nullptr;
+        Deko3DWriter *to = nullptr;
+    };
+    extern Deko3DWritten g_deko3dWritten;
     bool Deko3DSetBlendConstant(RenderCommandList *commandList, const float rgba[4]);
     // tw2de: the memexport buffer of the next draws (storage binding 14 of the graphics stages).
     bool Deko3DBindMemExport(RenderCommandList *commandList, const RenderBuffer *buffer);
@@ -796,9 +838,14 @@ namespace plume {
     // buffer at 'address'; and the CPU's copy of the shared constants bound textures are read from (bindTextures), for
     // a shared uniform buffer the renderer pushes (nullptr: read where the bound buffer's memory is, as before).
     bool Deko3DBindUniform(RenderCommandList *commandList, uint32_t slot, uint64_t address, uint32_t size);
+    // tw2de (2026-12-29): the next indexed draw has the pipeline, the uniform buffers and the texture words of the draw recorded last (nothing was
+    // recorded in between but constants and its mesh): neither are looked at again.
+    void Deko3DNextDrawRepeats(RenderCommandList *commandList);
     bool Deko3DPushUniform(RenderCommandList *commandList, uint64_t address, uint32_t uboSize, uint32_t offset,
                            const void *data, uint32_t size);
     bool Deko3DSetSharedWords(RenderCommandList *commandList, const void *cpu, uint32_t size);
+    // The same from a copy the list keeps, which the pushes into that buffer change too: for a list played after the renderer has gone on.
+    void Deko3DCopySharedWords(RenderCommandList *commandList, const void *cpu, uint32_t size);
     // tw2de (2026-11-06, the renderer's motion vectors for FSR 3): the colour targets the next draws write beyond the
     // bound pipeline's own targets, a 4-bit write mask per target at bit 4 * target (0: none, as the pipelines have them;
     // their blending stays off). For the scene's draws that write a target the game knows nothing of.
@@ -928,6 +975,13 @@ namespace plume {
         bool tiledCache = false;
     };
     void Deko3DSetOptions(const Deko3DOptions &options);
+    // tw2de (2026-12-28, from mf2_nx): a draw (the bound pipeline's primitive) whose DkDrawIndirectData (vertex count, instance
+    // count, first vertex, first instance) the GPU reads at 'params' when it reaches the draw, so the CPU may still set
+    // the instance count to 0 (the draw left out) until the list is submitted. And memory for such parameters, uncached
+    // for the CPU and the GPU (Deko3DMakeParamBlock: its CPU and GPU addresses; false if none).
+    void Deko3DDrawInstancedIndirect(RenderCommandList *commandList, uint64_t params);
+    bool Deko3DMakeParamBlock(RenderDevice *device, uint32_t bytes, void **cpu, uint64_t *gpu);
+
     // tw2de (2026-10-19, render-thread proposal 13): read inline (barriers() reads it per call).
     extern Deko3DOptions g_deko3dOptions;
     inline const Deko3DOptions &Deko3DGetOptions() { return g_deko3dOptions; }

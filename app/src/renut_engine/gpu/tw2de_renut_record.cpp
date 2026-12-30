@@ -1,19 +1,22 @@
 // tw2de (package 28b): tw2de_renut_record_worker. See tw2de_renut_record.h.
 #include "renut_engine/gpu/tw2de_renut_record.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 #include <plume_render_interface.h>
 #include <plume_vulkan.h>
+#include <plume_deko3d.h>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -25,14 +28,14 @@
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
 
-REXCVAR_DEFINE_BOOL(tw2de_renut_record_worker, true, "Game/Enhancements",
+REXCVAR_DEFINE_BOOL(tw2de_renut_record_worker, false, "Game/Enhancements",
                     "Renut's renderer (package 28b): its command recording split across two threads, as tw2de's "
                     "renderer's deferred recording: the render thread records into a proxy (each plume call copied "
                     "into a command stream) and a worker on another core plays it on the real command list in the "
                     "same order, so plume's and NVK's recording work (a quarter of the render thread on the console) "
                     "leaves the render thread. The list is ended and submitted once the worker has played all of it. "
                     "Same commands, same order. CPU group; in-run A/B target 14");
-REXCVAR_DEFINE_INT32(tw2de_renut_record_worker_core, 0, "Game",
+REXCVAR_DEFINE_INT32(tw2de_renut_record_worker_core, 2, "Game",
                      "Renut's renderer, the Switch: the core of tw2de_renut_record_worker's thread (-1: not pinned; "
                      "the render thread has tw2de_ring_core, the pipeline workers tw2de_background_compile_core)")
     .range(-1, 2);
@@ -42,10 +45,12 @@ namespace tw2de::renut_gpu::record {
 namespace {
 
 constexpr int kWorkerPriority = 0x2D;          // just below the render thread (0x2C), above the game's threads (0x3B)
-constexpr size_t kChunkBytes = 256u << 10;     // a chunk of the stream (a command never spans two)
-constexpr size_t kPublishBytes = 64u << 10;    // handed to the worker once this much is recorded...
-constexpr uint32_t kPublishCommands = 384;     // ...or this many commands (so it starts early in each list; the PC
-                                               // run at 96 woke the worker about 70 times a frame)
+// tw2de (2026-12-29): a fixed ring of chunks handed over by two counters, no lock (with a mutex the render thread waited 1.7 ms a frame for the worker it
+// had just woken).
+constexpr size_t kChunkBytes = 64u << 10;    // a chunk of the stream (a command never spans two)
+constexpr uint32_t kChunks = 32;             // 2 MB in all
+constexpr size_t kPublishBytes = 40u << 10;  // handed to the worker once this much is recorded...
+constexpr uint32_t kPublishCommands = 1024;  // ...or this many commands (about 150 draws), so it starts early in each list
 
 enum Op : uint16_t {
   kBegin, kEnd, kBarriers, kDispatch, kDraw, kDrawIndexed, kSetPipeline, kSetComputeLayout, kSetComputePush,
@@ -53,7 +58,10 @@ enum Op : uint16_t {
   kSetIndexBuffer, kSetVertexBuffers, kSetViewports, kSetScissors, kSetFramebuffer, kSetDepthBias,
   kSetStencilReference, kClearColor, kClearDepthStencil, kCopyBufferRegion, kCopyTextureRegion, kCopyBuffer,
   kCopyTexture, kResolveTexture, kResolveTextureRegion, kDiscardTexture, kResetQueryPool, kWriteTimestamp,
-  kBlendConstants, kWriteSamplesPassed, kOpCount
+  kBlendConstants, kWriteSamplesPassed,
+  // tw2de (2026-12-29): deko3d's own (plume_deko3d.h Deko3DWriter).
+  kFlushToMemory, kMemExport, kFetchData, kStorage, kUniform, kNextRepeats, kPushUniform, kSharedWords, kExtraWriteMask, kDispatchRaw, kComputeBarrier,
+  kDrawIndirect, kMesh, kOpCount
 };
 
 struct Header {
@@ -71,30 +79,48 @@ static_assert(kPod<plume::RenderBufferBarrier> && kPod<plume::RenderTextureBarri
               kPod<plume::RenderBufferReference>, "the proxy copies these as bytes");
 
 struct Chunk {
-  std::unique_ptr<uint8_t[]> bytes{new uint8_t[kChunkBytes]};
+  std::unique_ptr<uint8_t[]> bytes;
   size_t used = 0;
   plume::RenderCommandList *target = nullptr;  // the real list the chunk's commands are for
 };
 
-// Render thread -> worker.
-std::mutex g_mutex;
-std::condition_variable g_work;   // a chunk queued, or stopping
-std::condition_variable g_done;   // a chunk played
-std::deque<Chunk *> g_queue;
-std::vector<Chunk *> g_free;
-bool g_worker_waiting = false;
-bool g_stop = false;
+// Render thread -> worker: chunk n is g_chunks_of[n % kChunks], written before g_handed says n + 1, its memory free again once g_played does.
+Chunk g_chunks_of[kChunks];
+std::atomic<int32_t> g_handed{0}, g_played{0};
+std::atomic<int32_t> g_asleep{0}, g_waited{0};  // the worker sleeps until g_handed changes; the render thread until g_played does
+std::atomic<bool> g_stop{false}, g_exited{false};
 bool g_started = false;
-bool g_exited = false;  // the worker returned (after a stop with everything played)
-uint64_t g_published = 0;  // chunks handed over (render thread, under g_mutex)
-uint64_t g_played = 0;     // chunks played (worker, under g_mutex)
+
+void Yield() {
+#if defined(__aarch64__)
+  for (int i = 0; i < 16; ++i)
+    __asm__ volatile("yield");
+#endif
+}
+// Sleeps while `at` is `value` (or a while: every caller looks again). Wake: whoever sleeps so.
+void SleepWhile(std::atomic<int32_t> &at, int32_t value) {
+#if REX_PLATFORM_SWITCH
+  svcWaitForAddress(&at, ArbitrationType_WaitIfEqual, value, 20'000'000);
+#else
+  (void)at, (void)value;
+  std::this_thread::sleep_for(std::chrono::microseconds(50));
+#endif
+}
+void Wake(std::atomic<int32_t> &at) {
+#if REX_PLATFORM_SWITCH
+  svcSignalToAddress(&at, SignalType_Signal, 0, 1);
+#else
+  (void)at;
+#endif
+}
 
 // Statistics.
 std::atomic<uint64_t> g_commands{0}, g_chunks{0}, g_drains{0}, g_drain_wait_us{0}, g_worker_busy_us{0}, g_lists{0},
     g_direct_lists{0}, g_wakes{0};
 
 bool On() {
-  static const bool on = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(tw2de_renut_record_worker));
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(tw2de_renut_record_worker))); });
   return on && RecordWorkerAbOn();
 }
 
@@ -108,35 +134,33 @@ void Worker() {
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[renut] record worker at priority 0x{:X}{}, {}", kWorkerPriority, priority_ok ? "" : " (NOT accepted)",
               core < 0 ? std::string("not pinned") : fmt::format("core {}{}", core, core_ok ? "" : " (NOT accepted)"));
 #endif
-  for (;;) {
-    Chunk *c = nullptr;
-    {
-      std::unique_lock lock(g_mutex);
-      while (g_queue.empty() && !g_stop) {
-        g_worker_waiting = true;
-        g_work.wait(lock);
-        g_worker_waiting = false;
+  for (int32_t taken = 0;;) {
+    if (g_handed.load(std::memory_order_acquire) == taken) {
+      // The next chunk is often there within a few microseconds: looked for that long, then asleep (no core kept busy).
+      const auto from = std::chrono::steady_clock::now();
+      while (g_handed.load(std::memory_order_acquire) == taken && std::chrono::steady_clock::now() - from < std::chrono::microseconds(15))
+        Yield();
+      if (g_handed.load(std::memory_order_acquire) == taken) {
+        if (g_stop.load(std::memory_order_acquire)) {
+          g_exited.store(true, std::memory_order_release);
+          return;
+        }
+        g_asleep.store(1, std::memory_order_seq_cst);
+        SleepWhile(g_handed, taken);
+        g_asleep.store(0, std::memory_order_seq_cst);
+        continue;
       }
-      if (g_queue.empty()) {
-        g_exited = true;  // stopping, and everything is played
-        g_done.notify_all();
-        return;
-      }
-      c = g_queue.front();
-      g_queue.pop_front();
     }
+    Chunk &c = g_chunks_of[uint32_t(taken) % kChunks];
     const auto t0 = std::chrono::steady_clock::now();
-    Play(c->target, c->bytes.get(), c->bytes.get() + c->used);
+    Play(c.target, c.bytes.get(), c.bytes.get() + c.used);
     g_worker_busy_us.fetch_add(
         uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
         std::memory_order_relaxed);
-    {
-      std::lock_guard lock(g_mutex);
-      c->used = 0;
-      g_free.push_back(c);
-      ++g_played;
-    }
-    g_done.notify_all();
+    c.used = 0;
+    g_played.store(++taken, std::memory_order_seq_cst);
+    if (g_waited.load(std::memory_order_seq_cst))
+      Wake(g_played);
   }
 }
 
@@ -173,6 +197,9 @@ struct ResolveRegionHead { const plume::RenderTexture *dst; uint32_t x, y; const
                            uint32_t has_rect; plume::RenderResolveMode mode; };
 struct QueryHead { const plume::RenderQueryPool *pool; uint32_t first, count; };
 struct Floats4 { float v[4]; };
+struct Range { uint64_t address; uint32_t size, slot; };
+struct PushUniformHead { uint64_t address; uint32_t ubo_size, offset, size, pad; };
+struct DispatchRawHead { const plume::RenderPipeline *pipeline; plume::Deko3DRawBinds binds; uint32_t x, y, z; };
 
 void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
   while (p < end) {
@@ -199,7 +226,8 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
     case kSetPipeline: {
       auto *pipeline = static_cast<const plume::RenderPipeline *>(At<Ptr>(p).p);
       // tw2de_renut_tuning's NVK prefetch hint (the Switch), on the core that binds.
-      tw2de::renut_gpu::BeforePipelineBind(const_cast<plume::RenderPipeline *>(pipeline));
+      if (!::renut::gpu::IsDeko3D())
+        tw2de::renut_gpu::BeforePipelineBind(const_cast<plume::RenderPipeline *>(pipeline));
       cmd->setPipeline(pipeline);
       break;
     }
@@ -316,10 +344,38 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
       if (vk && vkCmdSetBlendConstants)
         vkCmdSetBlendConstants(vk, f.v);
 #else
-      (void)f;
+      plume::Deko3DSetBlendConstant(cmd, f.v);
 #endif
       break;
     }
+    case kMesh: plume::Deko3DDrawMesh(cmd, At<plume::Deko3DMesh>(p)); break;
+    case kFlushToMemory: plume::Deko3DFlushToMemory(cmd); break;
+    case kMemExport: plume::Deko3DBindMemExport(cmd, static_cast<const plume::RenderBuffer *>(At<Ptr>(p).p)); break;
+    case kFetchData: { const Range &r = At<Range>(p); plume::Deko3DBindFetchData(cmd, r.address, r.size); break; }
+    case kStorage: { const Range &r = At<Range>(p); plume::Deko3DBindStorage(cmd, r.slot, r.address, r.size); break; }
+    case kUniform: { const Range &r = At<Range>(p); plume::Deko3DBindUniform(cmd, r.slot, r.address, r.size); break; }
+    case kNextRepeats: plume::Deko3DNextDrawRepeats(cmd); break;
+    case kPushUniform: {
+      const PushUniformHead &u = At<PushUniformHead>(p);
+      plume::Deko3DPushUniform(cmd, u.address, u.ubo_size, u.offset, Array<uint8_t>(p, u.size), u.size);
+      break;
+    }
+    case kSharedWords: {
+      const uint32_t n = At<CountHead>(p).count;
+      if (n)
+        plume::Deko3DCopySharedWords(cmd, Array<uint8_t>(p, n), n);
+      else
+        plume::Deko3DSetSharedWords(cmd, nullptr, 0);
+      break;
+    }
+    case kExtraWriteMask: plume::Deko3DSetExtraWriteMask(cmd, At<CountHead>(p).count); break;
+    case kDispatchRaw: {
+      const DispatchRawHead &d = At<DispatchRawHead>(p);
+      plume::Deko3DDispatchRaw(cmd, d.pipeline, d.binds, d.x, d.y, d.z);
+      break;
+    }
+    case kComputeBarrier: plume::Deko3DComputeBarrier(cmd, At<CountHead>(p).count != 0); break;
+    case kDrawIndirect: plume::Deko3DDrawInstancedIndirect(cmd, At<Range>(p).address); break;
     default:
       REXLOG_ERROR("[renut] record worker: unknown command {}", h.op);
       return;
@@ -329,7 +385,7 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
 }
 
 // The proxy. Render thread only.
-class Recorder final : public plume::RenderCommandList {
+class Recorder final : public plume::RenderCommandList, public plume::Deko3DWriter {
 public:
   plume::RenderCommandList *real = nullptr;
 
@@ -367,18 +423,11 @@ public:
   // Hands the recorded chunk to the worker (always when 'full'; else once enough is recorded).
   void Publish(bool full) {
     if (cur_ && cur_->used && (full || cur_->used >= kPublishBytes || commands_ >= kPublishCommands)) {
-      Chunk *c = cur_;
+      cur_->target = real;  // every command since the last hand-over is for the list open now (Wrap)
       cur_ = nullptr;
-      c->target = real;  // every command since the last hand-over is for the list open now (Wrap)
-      bool wake;
-      {
-        std::lock_guard lock(g_mutex);
-        g_queue.push_back(c);
-        ++g_published;
-        wake = g_worker_waiting;
-      }
-      if (wake) {
-        g_work.notify_one();
+      g_handed.store(++next_, std::memory_order_seq_cst);
+      if (g_asleep.load(std::memory_order_seq_cst)) {
+        Wake(g_handed);
         g_wakes.fetch_add(1, std::memory_order_relaxed);
       }
       g_chunks.fetch_add(1, std::memory_order_relaxed);
@@ -386,30 +435,38 @@ public:
       commands_ = 0;
     }
     if (!cur_) {
-      std::lock_guard lock(g_mutex);
-      if (!g_free.empty()) {
-        cur_ = g_free.back();
-        g_free.pop_back();
-      }
+      WaitPlayed(next_ - int32_t(kChunks) + 1);  // (the ring is full: hardly ever)
+      cur_ = &g_chunks_of[uint32_t(next_) % kChunks];
     }
-    if (!cur_)
-      cur_ = new Chunk();
+  }
+
+  // Until the worker has played `count` chunks.
+  static void WaitPlayed(int32_t count) {
+    if (g_played.load(std::memory_order_acquire) - count >= 0)
+      return;
+    const auto t0 = std::chrono::steady_clock::now();
+    ::renut::gpu::render_thread::WaitScope wait;
+    for (;;) {
+      const int32_t now = g_played.load(std::memory_order_acquire);
+      if (now - count >= 0)
+        break;
+      if (std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(30)) {
+        Yield();
+        continue;
+      }
+      g_waited.store(1, std::memory_order_seq_cst);
+      SleepWhile(g_played, now);
+      g_waited.store(0, std::memory_order_seq_cst);
+    }
+    g_drain_wait_us.fetch_add(
+        uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+        std::memory_order_relaxed);
   }
 
   void Drain() {
     Publish(true);
-    const auto t0 = std::chrono::steady_clock::now();
-    {
-      std::unique_lock lock(g_mutex);
-      if (g_played != g_published) {
-        ::renut::gpu::render_thread::WaitScope wait;
-        g_done.wait(lock, [] { return g_played == g_published; });
-      }
-    }
+    WaitPlayed(next_);
     g_drains.fetch_add(1, std::memory_order_relaxed);
-    g_drain_wait_us.fetch_add(
-        uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
-        std::memory_order_relaxed);
   }
 
   // A command ends; it goes out once the chunk has enough (the worker starts early in a list).
@@ -578,8 +635,43 @@ public:
     Done();
   }
 
+  // tw2de (2026-12-29): deko3d's own calls.
+  void mesh(const plume::Deko3DMesh &mesh) override {
+    Put(Emit(kMesh, Size<plume::Deko3DMesh>()), mesh);
+    Done();
+  }
+  void *pushUniformSpace(uint64_t address, uint32_t ubo_size, uint32_t offset, uint32_t size) override {
+    return Put(Emit(kPushUniform, Size<PushUniformHead>() + Size<uint8_t>(size)), PushUniformHead{address, ubo_size, offset, size, 0});
+  }
+  void flushToMemory() override { Emit(kFlushToMemory, 0); Done(); }
+  void blendConstant(const float rgba[4]) override { BlendConstants(rgba); }
+  void memExport(const plume::RenderBuffer *buffer) override { PutPtr(kMemExport, buffer); }
+  void fetchData(uint64_t address, uint32_t size) override { PutRange(kFetchData, address, size, 0); }
+  void storage(uint32_t slot, uint64_t address, uint32_t size) override { PutRange(kStorage, address, size, slot); }
+  void uniform(uint32_t slot, uint64_t address, uint32_t size) override { PutRange(kUniform, address, size, slot); }
+  void nextRepeats() override { Emit(kNextRepeats, 0); }
+  void pushUniform(uint64_t address, uint32_t ubo_size, uint32_t offset, const void *data, uint32_t size) override {
+    uint8_t *p = Emit(kPushUniform, Size<PushUniformHead>() + Size<uint8_t>(size));
+    PutArray(Put(p, PushUniformHead{address, ubo_size, offset, size, 0}), static_cast<const uint8_t *>(data), size);
+  }
+  void sharedWords(const void *cpu, uint32_t size) override {
+    const uint32_t n = cpu ? size : 0;
+    uint8_t *p = Emit(kSharedWords, Size<CountHead>() + Size<uint8_t>(n));
+    PutArray(Put(p, CountHead{n}), static_cast<const uint8_t *>(cpu), n);
+  }
+  void extraWriteMask(uint32_t mask) override { Put(Emit(kExtraWriteMask, Size<CountHead>()), CountHead{mask}); }
+  void dispatchRaw(const plume::RenderPipeline *pipeline, const plume::Deko3DRawBinds &binds, uint32_t x, uint32_t y, uint32_t z) override {
+    Put(Emit(kDispatchRaw, Size<DispatchRawHead>()), DispatchRawHead{pipeline, binds, x, y, z});
+    Done();
+  }
+  void computeBarrier(bool light) override { Put(Emit(kComputeBarrier, Size<CountHead>()), CountHead{light ? 1u : 0u}); Done(); }
+  void drawIndirect(uint64_t params) override { PutRange(kDrawIndirect, params, 0, 0); Done(); }
+
 private:
+  void PutRange(Op op, uint64_t address, uint32_t size, uint32_t slot) { Put(Emit(op, Size<Range>()), Range{address, size, slot}); }
+
   Chunk *cur_ = nullptr;
+  int32_t next_ = 0;  // the chunk being recorded: as many were handed over
   uint32_t commands_ = 0;
 
   void PutPtr(Op op, const void *ptr) {
@@ -614,20 +706,22 @@ Recorder g_recorder;
 }  // namespace
 
 plume::RenderCommandList *Wrap(plume::RenderCommandList *real) {
-  // Vulkan only: the blend constant is played as a Vulkan command (SetBlendConstant's own call).
-  if (!real || !::renut::gpu::IsVulkan() || !On()) {
+  // tw2de (2026-12-29): and deko3d (its own calls: Deko3DWriter).
+  if (!real || !On()) {
+    plume::g_deko3dWritten.list = nullptr;
     g_direct_lists.fetch_add(1, std::memory_order_relaxed);
     return real;
   }
-  {
-    std::lock_guard lock(g_mutex);
-    if (!g_started) {
-      g_started = true;
-      StartLongLivedThread(&Worker, 256u << 10);
-    }
+  if (!g_started) {
+    g_started = true;
+    for (Chunk &c : g_chunks_of)
+      c.bytes.reset(new uint8_t[kChunkBytes]);
+    StartLongLivedThread(&Worker, 256u << 10);
   }
   // Every earlier list was drained before its submit: the stream is empty here, so the target switches cleanly.
   g_recorder.real = real;
+  if (::renut::gpu::IsDeko3D())
+    plume::g_deko3dWritten = {&g_recorder, &g_recorder};
   g_lists.fetch_add(1, std::memory_order_relaxed);
   return &g_recorder;
 }
@@ -652,10 +746,10 @@ void Shutdown() {
   if (!g_started)
     return;
   g_recorder.Drain();
-  std::unique_lock lock(g_mutex);
-  g_stop = true;
-  g_work.notify_all();
-  g_done.wait(lock, [] { return g_exited; });
+  g_stop.store(true, std::memory_order_release);
+  Wake(g_handed);
+  while (!g_exited.load(std::memory_order_acquire))
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 void Report(int seconds) {

@@ -2,6 +2,8 @@
  * @file    gpu/render/graphics_options.cpp
  */
 #include "renut_engine/gpu/render/graphics_options.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
@@ -38,7 +40,8 @@ REXCVAR_DEFINE_STRING(renut_anisotropic_filtering, "Game", "Nuts&Bolts/Graphics"
                       "16x.")
     .allowed({"Game", "2x", "4x", "8x", "16x"});
 
-REXCVAR_DEFINE_STRING(renut_post_process_precision, "High", "Nuts&Bolts/Graphics",
+// tw2de (2026-12-28): "Game" by default (was "High"): half the memory traffic of these targets.
+REXCVAR_DEFINE_STRING(renut_post_process_precision, "Game", "Nuts&Bolts/Graphics",
                       "Precision of the bloom, depth of field and SSAO buffers: Game keeps the "
                       "console's 8 bits (faint glow shows as blobs sliding over dark areas), High "
                       "uses 16 bits.")
@@ -196,8 +199,10 @@ static bool DisplayIs1080p(bool docked) {
 // tw2de (2026-11-07, tw2de_diag_output): whether the output is 1920x1080 now (docked at a 1080p display
 // resolution), read at each frame's latch.
 static bool Output1080pNow() {
-  static const int32_t mode = REXCVAR_GET(tw2de_diag_output);
-  static const bool able = mode != 1 && IsDeko3D();
+  static std::atomic<uint64_t> mode_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int32_t mode = rex::OnceValue<int32_t>(mode_once_, [&] { return REXCVAR_GET(tw2de_diag_output); });
+  static std::atomic<int8_t> able_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool able = rex::OnceFlag(able_once_, [&] { return bool(mode != 1 && IsDeko3D()); });
   if (!able)
     return false;
   if (mode == 2)

@@ -59,6 +59,12 @@ struct DrawCall {
   u32 up_vertex_count = 0;
   const u8 *up_indices = nullptr;
   bool up_indices_32 = false;
+  uint64_t native_name = 0;  // tw2de (2026-12-28, native_state.inl): the name of the draw's state (NativeNameOfLocked); 0 none
+  uint64_t native_base = 0;  // the same without its textures
+  const struct DrawMesh *mesh = nullptr;
+  const struct VertexDeclarationRecord *native_declaration = nullptr;  // what its vertices are read by, as DrawStateLocked finds it
+  const u32 *native_strides = nullptr;                          // its strides, null: the streams' own
+  int native_source = 0;                                        // draw.cpp g_decl_source
 };
 
 // Reads the guest vertex buffers (and vertex fetch buffers) the draws recorded
@@ -88,6 +94,19 @@ struct ReplayConstants {
 // snapshot's.
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call,
                      const ReplayConstants *replay = nullptr);
+
+// tw2de (2026-12-27, native_state.inl): what an indexed draw's mesh is bound as.
+struct DrawMesh {
+  u32 declaration = 0, index_buffer = 0;
+  u32 stream0_words[2] = {}, stream0_stride = 0, stream0_buffer = 0;  // the fetch constant's words
+};
+// A draw from its state object, made at once on the thread that draws, 'device_state' the D3DDevice as it is. False: there is none it can be
+// made from, nothing was recorded (DrawStateLocked draws it and makes one). Repeat: the state is the native draw's right before it.
+bool NativeStateOn();
+// live: the state is the device itself, not a copy of it (the name made last may be taken).
+void NativeNameOfLocked(const u8 *device_state, DrawCall &call, DrawMesh &mesh, bool live = false);
+bool NativeDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants);
+bool NativeRepeatDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &constants);
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): set by backend/queued.cpp around a draw of its delta chain
 // (tw2de_renut_snapshot_deltas): the device chunks that changed since the chain's previous draw. The chain's chunks: the

@@ -38,7 +38,27 @@ std::string TakeTextureUploadReport();
 struct DepthImage;   // render/surfaces.h
 struct HostSurface;
 
+struct HostTexture;
+// tw2de (2026-12-27): the plain textures (draw.cpp RenewPlain) native states were found right with, looked at together once a frame
+// (PlainSweepLocked). `g_plain_generation`: another one when one of them was written, replaced or went: a state with plain textures alone
+// that was right in this generation still is.
+struct PlainListed {
+  u32 at = 0;  // in the list, + 1; 0: not in it
+  u32 va = 0, header[6] = {};
+  PlainListed() = default;
+  PlainListed(const PlainListed &) = delete;
+  PlainListed &operator=(const PlainListed &) = delete;
+  ~PlainListed() { Forget(); }
+  void Forget() {
+    if (at)
+      Drop(true);
+  }
+  void Drop(bool changed);
+};
+extern std::vector<HostTexture *> g_plain_textures;
+extern uint64_t g_plain_generation;
 struct HostTexture {
+  PlainListed plain;
   u32 guest_va = 0;
   u32 desc[6] = {};  // the header fetch constant bits that define the data
 
@@ -98,6 +118,7 @@ struct HostTexture {
   // was written since).
   uint64_t last_hash = 0;
   uint64_t hash_interval = UINT64_MAX;
+  uint64_t serial = 0;  // tw2de (2026-12-27): another one for each image made (Create)
   uint64_t read_interval = UINT64_MAX;
   uint64_t trace_frame = UINT64_MAX;  // tw2de: tw2de_renut_diag_resolve_trace's frame
   bool uploaded = false;
@@ -192,6 +213,7 @@ struct HostTexture {
   uint64_t handed_generation = 0;
   uint64_t handed_writes = 0;
   // TW2 (2026-11-14, tw2de_lookahead; render/draw.cpp "Look-ahead").
+  bool cond_copy_open = false;  // tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy): its copy may still be left out
   bool la_dead = false;   // its content was given up: the next item to touch it is a resolve over all of it
   bool la_watch = false;  // its content was copied with the queue not telling: which comes first, a use or a resolve
   bool la_hint = false;   // last time a resolve came first, close by: the queue is worth a short wait
@@ -205,6 +227,7 @@ struct TextureBinding {
   uint32_t slot = 0;
   TextureDimension dimension = TextureDimension::Tex2D;
   bool stacked = false;  // a 2D array fetched as 3D (dimension Tex3D)
+  uint32_t layers = 2;   // TW2 (2026-12-28): its host layers (StackedLayers)
   RenderScale scale;     // HostTexture::scale
   // The scale its host levels reach (HostTexture::extra_levels), 1x without
   // them; the sampler takes it (SamplerSlotLocked).
@@ -219,6 +242,8 @@ struct TextureBinding {
 constexpr uint32_t kStackedTextureBit = 0x80000000u;
 constexpr uint32_t kStackedLayerLinearBit = 0x40000000u;
 constexpr uint32_t kStackedLayerWrapBit = 0x20000000u;
+// TW2 (2026-12-28): a stacked texture's host layers less one, six bits (shader_common_glsl.h stackedLayers).
+constexpr uint32_t kStackedLayersShift = 20;
 // Any descriptor index: bits 26-28 hold HostTexture::scale's code, whose
 // factor the shaders divide the texture's size by for texel offsets and
 // texel coordinates (RENUT_RESOLUTION_SCALE_SHIFT in shader_common.h).
@@ -274,7 +299,14 @@ struct BindEffects {
 };
 // Bumped by everything BindTextureLocked reads besides its arguments and the guest header: a texture created, retired
 // or uploaded, a resolve destination set (every resolve), depth words copied or a view of them made.
+extern uint64_t g_plain_epoch;  // tw2de (2026-12-27): textures.cpp
+bool ResolveInRangeLocked(u32 first_page, u32 bytes);  // a resolve (or its depth words) has a destination that begins there
+HostTexture *TextureAtLocked(u32 texture_va);  // the host texture made for a guest one, null for none
 extern uint64_t g_texture_epoch;
+// tw2de (2026-12-27): a host texture made, retired, moved to or from its address, or written by the GPU first: all that can change what a plain
+// texture (RenewPlain) is bound as within a frame (g_plain_epoch's changes among them). g_texture_epoch also moves with every hand-over of a target (some
+// 50 a frame), which no plain texture has.
+extern uint64_t g_texture_objects;
 // tw2de (2026-10-19, render-thread proposal 3): bumped by every depth resolve (GetDepthResolveTextureLocked).
 // g_texture_epoch is now bumped only by what changes a binding: a texture made or retired, a view or slot made, a
 // resolve destination or depth words entry that changes, depth words copied, a depth hand-over's state; no longer by
@@ -290,6 +322,11 @@ void DepthHandOverForgetLocked(HostTexture &dest);
 // tw2de (2026-11-08): a destination left in a target's image drawn into its own texture (for a copy of it).
 // 0 nothing to draw, 1 drawn from a target's image, 2 from a held image, 3 / 4 the same failed.
 int DepthHandOverMaterialiseLocked(HostTexture &dest);
+// tw2de (2026-12-28, from mf2_nx, tw2de_colour_lazy_copy) (render/draw.cpp): its copy is read; before lists go to the GPU ('all': the open one too); a
+// slot's GPU work is done.
+void CondCopyNeedLocked(HostTexture &dest);
+void CondCopyBeforeSubmitLocked(bool all);
+void CondCopySlotFreeLocked(uint32_t slot);
 // TW2 (2026-11-14, tw2de_lookahead): a bind of a destination with la_dead or la_watch set (render/draw.cpp), and
 // whether six fetch words (TextureFetch::FromHeader of a resolve's destination header) name 't's data.
 void LookAheadUsedLocked(HostTexture &t);

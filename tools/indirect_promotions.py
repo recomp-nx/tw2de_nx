@@ -94,7 +94,7 @@ def main():
     rows.sort(key=lambda r: (-r[0], r[1]))
     promoted = sum(r[3] for r in rows)
     lines = ['# Indirect call sites that go to one target: tools/indirect_calls.py --promote turns each into a guarded',
-             '# direct call. Written by tools/indirect_promotions.py from a PC census (sa2_diag_indirect_census); the',
+             '# direct call. Written by tools/indirect_promotions.py from a census (tw2de_diag_indirect_census); the',
              '# guard compares the target, so the list only has to be good, not complete.',
              '# Census: %d sites, %d calls. Promoted: %d sites whose guards catch %.1f %% of the calls (%d of them with'
              % (len(sites), total, len(rows), 100.0 * promoted / total, chained),

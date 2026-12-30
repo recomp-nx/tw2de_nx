@@ -26,6 +26,7 @@
 #include <rex/hook.h>
 #include <xxhash.h>  // tw2de (2026-11-08)
 
+#include "cpu/tw2de_native_setters.h"  // tw2de (2026-12-28): StateChanged
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
 
@@ -522,6 +523,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
     // have found none there (FindShaderLocked).
     ForgetShader(shader_va);
     DetachHostShaderPrefetch(shader.get());  // tw2de (2026-11-05, seen18): before the old record goes
+    tw2de::native::StateChanged();
     shader = std::make_unique<ShaderRecord>();
     shader->kind = kind;
     shader->self_va = shader_va;

@@ -28,6 +28,7 @@
 #include <fmt/format.h>
 REXCVAR_DECLARE(bool, tw2de_diag_log);  // tw2de (2026-11-10): textures.cpp
 
+#include "cpu/tw2de_native_setters.h"  // tw2de (2026-12-28): StateChanged
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
 #include "renut_engine/gpu/tw2de_renut_select.h"
 #include <rex/types.h>
@@ -308,6 +309,13 @@ REX_EXTERN(__imp__sub_82D2C598);  // tw2de: the game's D3DDevice_Resolve
 REX_EXTERN(__imp__sub_82D22DD8);  // tw2de: the game's D3DDevice_BeginTiling
 REX_EXTERN(__imp__sub_82D23148);  // tw2de: the game's D3DDevice_EndTiling
 
+// tw2de (2026-12-28, from mf2_nx's of 2026-12-26): Direct3D's own Clear and Resolve only write packets nobody runs, but while a tiled scene is made
+// (bits of 0x2B3C, the predication 0x3324) or a command buffer recorded: only then are they run.
+static bool OwnWorkDone(u32 device) {
+  const auto *bytes = GuestPtr<const u8>(device);
+  return !TW2DE_OLD_RENDER_PATH && bytes && !(bytes[0x2B3C] & 0x3E) && !*reinterpret_cast<const u32 *>(bytes + 0x3324) && !IsRecordingCommandBuffer(device);
+}
+
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect,
 //                       const D3DVECTOR4 *pColor, float Z, DWORD Stencil) [0x822811A0]
 // Z takes r7's slot, so Stencil arrives in r8.
@@ -319,6 +327,8 @@ void D3DDevice_ClearF_hook(u32 device, u32 flags, u32 rect_va, u32 color_va, dou
   if (color_va)
     ReadVector4(color_va, color);
   Clear(device, flags, has_rect ? &rect : nullptr, color, float(z), stencil, false);
+  if (OwnWorkDone(device))
+    return;
   // tw2de: the game's ClearF for the device work (its packets go to the ring sink).
   rex::ppc::GuestToHostFunction<void>(__imp__sub_82D18CB8, device, flags, rect_va, color_va, z, 0u, stencil);
 }
@@ -386,6 +396,16 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
   }
   Resolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y, dest_level,
           dest_slice, color_va, float(clear_z), clear_stencil, parameters);
+  // tw2de (2026-12-28): of the original's work only this is anyone's: the destination gets the number of the fence to come (the game's Lock of it
+  // waits for that).
+  if (OwnWorkDone(device)) {
+    if (const u32 tag = *GuestPtr<const be_u32>(device + d3d::kDeviceOffsetFenceTag))
+      if (auto *resource = GuestPtr<be_u32>(dest_texture)) {
+        resource[2] = tag;
+        resource[3] = tag;
+        return;
+      }
+  }
   // tw2de: the game's Resolve for the device work.
   rex::ppc::GuestToHostFunction<void>(__imp__sub_82D2C598, device, flags, rect_va, dest_texture, point_va,
                                       dest_level, dest_slice, color_va, clear_z, 0u, clear_stencil, parameters);
@@ -400,6 +420,7 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
 // a one-pass Z pass (Flags3 0x20); its ring segment for the tiles is left out.
 void D3DDevice_BeginTiling_hook(u32 device, u32 flags, u32 count, u32 rects_va, u32 color_va,
                                 double clear_z, u32 /*z_slot*/, u32 clear_stencil) {
+  tw2de::native::StateChanged();  // (the game's function writes states itself)
   // tw2de: the surfaces bound from here to EndTiling are backed by targets covering every tile; the game's
   // BeginTiling then does the device work (its clears come through the hooked ClearF, its tile segment goes to the
   // ring sink and the draws are recorded once, on the full-size targets).
@@ -434,6 +455,7 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 flags, u32 count, u32 rects_va, 
   }
   rex::ppc::GuestToHostFunction<void>(__imp__sub_82D22DD8, device, flags, count, rects_va, color_va, clear_z, 0u,
                                       clear_stencil);
+  tw2de::native::StateChanged();
 }
 
 // HRESULT D3DDevice_EndTiling(D3DDevice*, DWORD ResolveFlags, const D3DRECT *pResolveRects,
@@ -443,6 +465,7 @@ void D3DDevice_BeginTiling_hook(u32 device, u32 flags, u32 count, u32 rects_va, 
 // from the full-size target), then the host's tiling state is dropped.
 u32 D3DDevice_EndTiling_hook(u32 device, u32 resolve_flags, u32 rects_va, u32 dest_texture, u32 color_va,
                              double clear_z, u32 /*z_slot*/, u32 clear_stencil, u32 parameters) {
+  tw2de::native::StateChanged();  // (the game's function writes states itself)
   const u32 result = rex::ppc::GuestToHostFunction<u32>(__imp__sub_82D23148, device, resolve_flags, rects_va,
                                                          dest_texture, color_va, clear_z, 0u, clear_stencil,
                                                          parameters);
@@ -453,6 +476,7 @@ u32 D3DDevice_EndTiling_hook(u32 device, u32 resolve_flags, u32 rects_va, u32 de
       SetTilesLocked(nullptr, 0);
     });
   }
+  tw2de::native::StateChanged();
   return result;
 }
 

@@ -4,6 +4,7 @@
  *          submit and present.
  */
 #include <algorithm>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <array>
 #include <bit>
 #include <atomic>
@@ -238,7 +239,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   // menu's Upscaler (tw2de_renut_upscale_filter 1 Lanczos-2, 3 FSR 1's EASU); the rest bilinear.
   plume::RenderPipeline *pipeline = s.present_pipeline.get();
   if (vp.width > float(src_w) * 1.05f && image.gamma <= 0.0f) {
-    static const int32_t setting = REXCVAR_GET(tw2de_renut_upscale_filter);
+    static std::atomic<uint64_t> setting_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const int32_t setting = rex::OnceValue<int32_t>(setting_once_, [&] { return REXCVAR_GET(tw2de_renut_upscale_filter); });
     // tw2de (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && tw2de::frame_interval::MoviePlaying() ? 1 : setting;
     if (filter == 1 && s.present_lanczos_pipeline)
@@ -506,7 +508,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   g_last_output_size.store(uint64_t(out_w) << 32 | out_h, std::memory_order_relaxed);  // tw2de (2026-10-22)
 #if defined(__SWITCH__)
   {
-    static const int32_t dump_at = REXCVAR_GET(tw2de_diag_dump_threads_at);
+    static std::atomic<uint64_t> dump_at_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const int32_t dump_at = rex::OnceValue<int32_t>(dump_at_once_, [&] { return REXCVAR_GET(tw2de_diag_dump_threads_at); });
     static auto first = std::chrono::steady_clock::now();
     static int dumps = 0;
     if (dump_at > 0 && dumps < 4 &&

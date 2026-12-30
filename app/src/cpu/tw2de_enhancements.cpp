@@ -7,6 +7,10 @@
 #include <rex/thread/mutex.h>
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
 
+#if defined(__SWITCH__)
+extern "C" void _start(void);  // the program's first instruction
+#endif
+
 // tw2de (2026-10-22): the SDK's Switch profiler reads this flag by name (switch_perf.cpp), and only a title that
 // defines it can set it from tw2de.toml; without it, only the stacks_profile.flag file in log/ turned sampling on.
 REXCVAR_DEFINE_BOOL(tw2de_show_compile_notice, true, "tw2de",
@@ -50,6 +54,7 @@ REXCVAR_DEFINE_BOOL(tw2de_cpu_verify, false, "Game/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace tw2de {
+void IndirectCensusInit();
 
 bool EnhancementActive(EnhancementGroup group, bool own_key) {
   return own_key && (group == EnhancementGroup::kCpu ? REXCVAR_GET(tw2de_cpu_enhancements)
@@ -59,10 +64,25 @@ bool EnhancementActive(EnhancementGroup group, bool own_key) {
 void ApplyMasterSwitches() {}
 
 void LogEnhancements() {
+#if defined(__SWITCH__)
+  // tw2de (2026-12-30): the bootstrapper (sdk/bootstrap) puts it on a 2 MB boundary; hbloader alone does not.
+  const auto program = reinterpret_cast<uintptr_t>(&_start);
+  if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[program] at 0x{:X}, {} 2 MB boundary", program, program & 0x1FFFFF ? "not on a" : "on a");
+#endif
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[enhancements] cpu {} non-cpu {} verify {}", REXCVAR_GET(tw2de_cpu_enhancements),
               REXCVAR_GET(tw2de_noncpu_enhancements), REXCVAR_GET(tw2de_cpu_verify));
   // tw2de (2026-10-22): before the module launches (OnPostSetup), so no region is open when it changes.
+#if defined(REX_GUEST_ATOMIC_LOCK_SWITCH)
   rex::thread::guest_atomic_lock_mode = REXCVAR_GET(tw2de_guest_atomic_lock);
+#else
+  // tw2de (2026-12-23, from FNXF XIII-LR): the generated code has mode 0 at compile time (tools/msr_fences.py); the
+  // switch needs a build with CMake TW2DE_GUEST_ATOMIC_LOCK_SWITCH.
+  rex::thread::guest_atomic_lock_mode = 0;
+  if (REXCVAR_GET(tw2de_guest_atomic_lock) != 0)
+    REXLOG_WARN("[enhancements] tw2de_guest_atomic_lock {} ignored: this build has mode 0 at compile time "
+                "(CMake TW2DE_GUEST_ATOMIC_LOCK_SWITCH)", REXCVAR_GET(tw2de_guest_atomic_lock));
+#endif
+  IndirectCensusInit();  // tw2de_diag_indirect_census (cpu/tw2de_indirect_census.cpp)
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[enhancements] guest atomic regions: {}",
               rex::thread::guest_atomic_lock_mode == 0   ? "no lock (tw2de_guest_atomic_lock 0)"
               : rex::thread::guest_atomic_lock_mode == 1 ? "own lock (tw2de_guest_atomic_lock 1)"

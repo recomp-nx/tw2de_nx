@@ -48,6 +48,11 @@ FLOAT = re.compile(r'^\t((?:ctx\.)?temp)\.u32 = REX_LOAD_D_U32\((' + REGNAME + r
 FLOAT_USE = re.compile(r'\.f64 = (?:double\((?:ctx\.)?temp\.f32\)|rex::ppc::SingleToDoubleAnyMode\((?:ctx\.)?temp\.u32\));$')
 DOUBLE = re.compile(r'^\t((?:ctx\.)?f\d+)\.u64 = REX_LOAD_D_U64\((' + REGNAME + r')\.u32, (-?\d+)\);$')
 INT = re.compile(r'^\t(' + REGNAME + r')\.u64 = REX_LOAD_D_(U8|U16|U32|U64)\((' + REGNAME + r')\.u32, (-?\d+)\);$')
+# tw2de (2026-12-21, from FNXF XIII-2's 2026-11-18 via fnxf_xiii_lr): this generator's forms (the displacement added inside the macro; a single load already in
+# float_loads.py's form, which runs on the tree before this step when the tree is not regenerated).
+FLOAT_X2 = re.compile(r'^\t((?:ctx\.)?f\d+)\.f64 = double\(REX_LOAD_F32\((' + REGNAME + r')\.u32 \+ (-?\d+)\)\);$')
+DOUBLE_X2 = re.compile(r'^\t((?:ctx\.)?f\d+)\.u64 = REX_LOAD_U64\((' + REGNAME + r')\.u32 \+ (-?\d+)\);$')
+INT_X2 = re.compile(r'^\t(' + REGNAME + r')\.u64 = REX_LOAD_(U8|U16|U32|U64)\((' + REGNAME + r')\.u32 \+ (-?\d+)\);$')
 # lvx: the aligned effective address, then the load with its byte reversal.
 EA_SUM = re.compile(r'^\tea = \((' + REGNAME + r')\.u32 \+ (' + REGNAME + r')\.u32\) & ~0xF;$')
 EA_ONE = re.compile(r'^\tea = \((' + REGNAME + r')\.u32\) & ~0xF;$')
@@ -265,7 +270,16 @@ def main():
                     stats['floats'] += 1
                     dirty = True
                 continue
-            m = DOUBLE.match(line)
+            m = FLOAT_X2.match(line)
+            if m and m.group(2) in known:
+                c = constant(known[m.group(2)] + int(m.group(3)), 4)
+                if c:
+                    lines[i] = '\t%s.f64 = double(std::bit_cast<float>(REX_RO_U32(0x%08X, 0x%08X)));' % (
+                        m.group(1), c[0], c[1])
+                    stats['floats'] += 1
+                    dirty = True
+                continue
+            m = DOUBLE.match(line) or DOUBLE_X2.match(line)
             if m and m.group(2) in known:
                 c = constant(known[m.group(2)] + int(m.group(3)), 8)
                 if c:
@@ -273,7 +287,7 @@ def main():
                     stats['doubles'] += 1
                     dirty = True
                 continue
-            m = INT.match(line)
+            m = INT.match(line) or (None if DOUBLE_X2.match(line) else INT_X2.match(line))
             if m and not a.no_ints and m.group(3) in known:
                 c = constant(known[m.group(3)] + int(m.group(4)), SIZE[m.group(2)])
                 if c:

@@ -97,7 +97,8 @@ endfunction()
 
 function(rexglue_switch_add_nro target_name)
     # tw2de (2026-11-06): ROMFS: a folder packed into the NRO as its romfs (romfsInit, "romfs:/...").
-    cmake_parse_arguments(ARG "" "NAME;AUTHOR;VERSION;ICON;ROMFS" "" ${ARGN})
+    # tw2de (2026-12-30, from mf2_nx): ROMFS_DEPENDS: files whose change packs the NRO again (the romfs folder's stamp).
+    cmake_parse_arguments(ARG "" "NAME;AUTHOR;VERSION;ICON;ROMFS" "ROMFS_DEPENDS" ${ARGN})
     if(NOT ARG_NAME)
         set(ARG_NAME "${target_name}")
     endif()
@@ -117,20 +118,46 @@ function(rexglue_switch_add_nro target_name)
     find_program(REXGLUE_NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
     find_program(REXGLUE_ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
 
-    # Changing the icon must re-run packaging even when executable sources are unchanged.
-    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS "${ARG_ICON}")
+    # tw2de (2026-12-30, from mf2_nx): the NRO is packed in a step of its own after the link, not as the link's POST_BUILD: a
+    # new icon (or NACP, or romfs) packs the NRO again in seconds instead of linking the ELF again (with LTO about 20
+    # minutes; the icon was one of the link's LINK_DEPENDS and its path part of the link's command). The step runs
+    # again when the ELF, the NACP, the icon or ROMFS_DEPENDS change.
     set(_romfs_arg)
     if(ARG_ROMFS)
         set(_romfs_arg "--romfsdir=${ARG_ROMFS}")
     endif()
-    set(_dir "$<TARGET_FILE_DIR:${target_name}>")
-    add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
-            "${_dir}/${target_name}.nacp"
+    get_target_property(_dir ${target_name} RUNTIME_OUTPUT_DIRECTORY)
+    if(NOT _dir)
+        set(_dir "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    set(_nacp "${_dir}/${target_name}.nacp")
+    set(_nro "${_dir}/${target_name}.nro")
+    add_custom_command(OUTPUT "${_nacp}"
+        COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}" "${_nacp}"
+        COMMENT "Making ${target_name}.nacp"
+        VERBATIM)
+    set(_package COMMAND "${REXGLUE_ELF2NRO}" "$<TARGET_FILE:${target_name}>"
+        "${_nro}" "--nacp=${_nacp}" "--icon=${ARG_ICON}" ${_romfs_arg})
+    # tw2de (2026-12-30, from fnxf_xiii_lr): REXGLUE_NRO_PACK (the PC tool nro_pack, build_switch.py): the NRO is the bootstrapper (sdk/bootstrap), the program lies
+    # packed in its romfs beside the port's own files. The bootstrapper is compiled by one command with flags of its own (none of the build's PGO or LTO).
+    if(REXGLUE_NRO_PACK AND ARG_ROMFS)
+        set(_boot_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../bootstrap")
+        list(APPEND ARG_ROMFS_DEPENDS "${_boot_dir}/bootstrap.c" "${_boot_dir}/lz4_block.h" "${_boot_dir}/nro_pack.h" "${REXGLUE_NRO_PACK}")
+        set(_package
+            COMMAND "${CMAKE_C_COMPILER}" -Os -Wall -fno-asynchronous-unwind-tables -march=armv8-a+crc -mtune=cortex-a57 -mtp=soft -ftls-model=local-exec -fPIE -D__SWITCH__
+                -ffunction-sections -fdata-sections -I "${DEVKITPRO}/libnx/include" "${_boot_dir}/bootstrap.c"
+                "-specs=${CMAKE_BINARY_DIR}/switch.specs" -Wl,--gc-sections -L "${DEVKITPRO}/libnx/lib" -lnx -o "${_dir}/bootstrap.elf"
+            COMMAND "${REXGLUE_ELF2NRO}" "$<TARGET_FILE:${target_name}>" "${_dir}/${target_name}_program.nro"
+            COMMAND "${REXGLUE_NRO_PACK}" "${_dir}/${target_name}_program.nro" "${ARG_ROMFS}/program.npk"
+            COMMAND "${REXGLUE_ELF2NRO}" "${_dir}/bootstrap.elf"
+                "${_nro}" "--nacp=${_nacp}" "--icon=${ARG_ICON}" ${_romfs_arg})
+    endif()
+    add_custom_command(OUTPUT "${_nro}"
         # tw2de (2026-10-23): straight from the linked ELF. elf2nro copies only the loadable segments, so a stripped
         # copy gave the same NRO byte for byte (checked on v150) and only cost a 70 MB copy; the ELF keeps its symbols.
-        COMMAND "${REXGLUE_ELF2NRO}" "$<TARGET_FILE:${target_name}>"
-            "${_dir}/${target_name}.nro" "--nacp=${_dir}/${target_name}.nacp" "--icon=${ARG_ICON}" ${_romfs_arg}
+        ${_package}
+        DEPENDS ${target_name} "${_nacp}" "${ARG_ICON}" ${ARG_ROMFS_DEPENDS}
         COMMENT "Packaging ${target_name}.nro"
         VERBATIM)
+    add_custom_target(${target_name}_nro ALL DEPENDS "${_nro}")
 endfunction()

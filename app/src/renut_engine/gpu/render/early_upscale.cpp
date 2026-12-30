@@ -5,6 +5,8 @@
 // the post-processing and the UI draw at the output's size (their targets promoted). The scene's resolves are already
 // single-sampled (MSAA's too), so the pass reads them, not the scene's target. Switch only (the GLSL host shaders).
 #include "renut_engine/gpu/render/early_upscale.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <algorithm>
 #include <memory>
@@ -127,7 +129,8 @@ bool EarlyUpscaleLocked(HostTexture *src, uint32_t src_w, uint32_t src_h, HostTe
   push.translate[1] = float(src_h);
   push.texture_index = src->slot;
   push.sampler_index = kLinearClampSamplerSlot;
-  static const float filter = float(REXCVAR_GET(tw2de_early_upscale_filter));
+  static std::atomic<uint64_t> filter_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const float filter = rex::OnceValue<float>(filter_once_, [&] { return float(REXCVAR_GET(tw2de_early_upscale_filter)); });
   push.param0 = filter;
   cmd->setFramebuffer(u.framebuffer.get());
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dst_w), float(dst_h)));
@@ -181,7 +184,8 @@ bool EarlyUpscaleSurfaceLocked(HostSurface *src, HostSurface *dst) {
   push.translate[1] = float(src_h);
   push.texture_index = slot;
   push.sampler_index = kLinearClampSamplerSlot;
-  static const float filter = float(REXCVAR_GET(tw2de_early_upscale_filter));
+  static std::atomic<uint64_t> filter_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const float filter = rex::OnceValue<float>(filter_once_, [&] { return float(REXCVAR_GET(tw2de_early_upscale_filter)); });
   push.param0 = filter;
   cmd->setFramebuffer(u.framebuffer.get());
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dst_w), float(dst_h)));
@@ -279,7 +283,8 @@ bool EarlyUpscaleCopyLocked(HostSurface *src, uint32_t src_w, uint32_t src_h, Ho
   push.translate[1] = float(src_h);
   push.texture_index = u.copy_slot;
   push.sampler_index = kLinearClampSamplerSlot;
-  static const float filter = float(REXCVAR_GET(tw2de_early_upscale_filter));
+  static std::atomic<uint64_t> filter_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const float filter = rex::OnceValue<float>(filter_once_, [&] { return float(REXCVAR_GET(tw2de_early_upscale_filter)); });
   push.param0 = filter;
   cmd->setFramebuffer(u.framebuffer.get());
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dst_w), float(dst_h)));

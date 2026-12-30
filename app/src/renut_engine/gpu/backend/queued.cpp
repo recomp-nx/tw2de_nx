@@ -2,6 +2,7 @@
  * @file    gpu/backend/queued.cpp
  */
 #include "renut_engine/gpu/backend/queued.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <algorithm>
 #include <atomic>
@@ -140,7 +141,8 @@ void NoteShaderFetches(uint32_t shader_va, uint32_t fetch_mask) {
 }
 
 void FillDrawTag(Tag &tag, const uint8_t *device) {
-  static const bool on = REXCVAR_GET(tw2de_lookahead);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_lookahead)); });
   tag.kind = Tag::kUnknown;
   tag.count = 0;
   if (!on)
@@ -369,12 +371,92 @@ constexpr bool DeltaByteRead(u32 at) {
   return !(at < kDeltaUnreadEnd || (at >= kDeltaPrivateUnreadBegin && at < kDeltaPrivateUnreadEnd));
 }
 
+// tw2de (2026-12-28, from FNXF XIII-LR of 2026-12-12, from the base, bangaio-nx's of 2026-10-29): a chunk list as runs of
+// whole chunks at consecutive offsets, and each short chunk (the snapshot's last: 32 bytes here) as a run of its own.
+// MaskedDelta asks Lines64DifferMask (line_compare.h) which chunks of a run differ, then visits the set bits in order:
+// the chunks the per-chunk loop finds, in its order. The narrow list is three runs (12, 14 and 13 chunks) and the short
+// chunk.
+struct DeltaRun {
+  u8 first = 0;  // chunk index
+  u8 count = 0;  // chunks (at most 32: Lines64DifferMask's)
+  bool short_chunk = false;
+};
+struct DeltaRuns {
+  u32 count = 0;
+  DeltaRun run[16] = {};
+};
+constexpr DeltaRuns MakeDeltaRuns(const DeltaChunkList &l) {
+  DeltaRuns r{};
+  for (u32 k = 0; k < l.count; ++k) {
+    const u32 i = l.index[k];
+    const bool whole = DeltaChunkSize(i) == kDeltaUnitBytes;
+    if (whole && r.count) {
+      DeltaRun &last = r.run[r.count - 1];
+      if (!last.short_chunk && last.count < 32 && last.first + last.count == i &&
+          DeltaChunkOffset(i) == DeltaChunkOffset(last.first) + last.count * kDeltaUnitBytes) {
+        ++last.count;
+        continue;
+      }
+    }
+    r.run[r.count++] = DeltaRun{u8(i), u8(1), !whole};
+  }
+  return r;
+}
+constexpr DeltaRuns kDeltaAllRuns = MakeDeltaRuns(kDeltaAllChunks);
+constexpr DeltaRuns kDeltaReadRuns = MakeDeltaRuns(kDeltaReadChunks);
+static_assert(kDeltaAllRuns.count <= 16 && kDeltaReadRuns.count == 4 && kDeltaReadRuns.run[0].count == 12 &&
+              kDeltaReadRuns.run[1].count == 14 && kDeltaReadRuns.run[2].count == 13 &&
+              kDeltaReadRuns.run[3].short_chunk);  // XDK 20871
+// A short chunk (fewer than 64 bytes): 8 bytes at a time, inline (memcmp with a size known only at run time is a call).
+inline bool ShortChunkDiffers(const u8 *a, const u8 *b, u32 size) {
+  uint64_t diff = 0;
+  u32 k = 0;
+  for (; k + 8 <= size; k += 8) {
+    uint64_t x, y;
+    std::memcpy(&x, a + k, 8);
+    std::memcpy(&y, b + k, 8);
+    diff |= x ^ y;
+  }
+  for (; k < size; ++k)
+    diff |= u8(a[k] ^ b[k]);
+  return diff != 0;
+}
+// tw2de (2026-12-28, from FNXF XIII-LR of 2026-12-12, from the base, deadpool-nx's): a short chunk as fixed-size copies, the
+// last overlapping the one before it, which the compiler keeps inline (a variable-size memcpy is a call).
+inline void ShortChunkCopy(u8 *dst, const u8 *src, u32 size) {
+  if (size >= 16) {
+    u32 k = 0;
+    for (; k + 16 <= size; k += 16)
+      std::memcpy(dst + k, src + k, 16);
+    if (k < size)
+      std::memcpy(dst + size - 16, src + size - 16, 16);
+    return;
+  }
+  if (size >= 8) {
+    std::memcpy(dst, src, 8);
+    std::memcpy(dst + size - 8, src + size - 8, 8);
+    return;
+  }
+  if (size >= 4) {
+    std::memcpy(dst, src, 4);
+    std::memcpy(dst + size - 4, src + size - 4, 4);
+    return;
+  }
+  for (u32 k = 0; k < size; ++k)
+    dst[k] = src[k];
+}
+// tw2de (2026-12-28, from FNXF XIII-LR of 2026-12-12, from the base, ssasr-nx's): a buffer that must grow grows to its size rounded up to 'step', so a
+// pooled capture that grew once seldom grows again (a vector grown by resize gets exactly the size asked for). Only
+// capacity: the bytes written are the same.
+[[gnu::always_inline]] inline void GrowWithRoom(std::vector<u8> &v, size_t need, size_t step) {
+  if (need > v.capacity()) [[unlikely]]
+    v.reserve((need + step - 1) / step * step);
+}
+
 struct DeltaHeader {
   uint64_t chunks[2];  // chunk i follows: bit i % 64 of word i / 64
   uint64_t vs, ps;     // the float constant groups that follow (bit 63 - group), the vertex shader's first
 };
-// The most a delta holds: every chunk and every group.
-constexpr size_t kDeltaMaxBytes = sizeof(DeltaHeader) + d3d::kDeviceSnapshotSize;
 
 // Calls f(first, count) for each run of consecutive groups in an m_Pending mask (bit 63 - group).
 template <typename F>
@@ -425,7 +507,7 @@ uint64_t g_chain_seq = 0;
 
 bool DeltasOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
-  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas); });
+  return !render_thread::Direct() && tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_snapshot_deltas); });
 }
 bool ChainConstantsOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
@@ -434,10 +516,6 @@ bool ChainConstantsOn() {
 bool CaptureBatchesOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
   return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_capture_batches); });
-}
-bool NeonCompareOn() {
-  static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
-  return tw2de::OnceFlag(on, [] { return REXCVAR_GET(tw2de_renut_neon_compare); });
 }
 bool DeltasNarrowOn() {
   static std::atomic<int8_t> on{-1};  // tw2de (2026-12-16): tw2de_once.h
@@ -498,16 +576,16 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         // Whole chunks as a fixed-size copy, which stays inline.
         if (size == kDeltaUnitBytes)
           std::memcpy(g_delta_device + DeltaChunkOffset(i), from, kDeltaUnitBytes);
-        else
-          std::memcpy(g_delta_device + DeltaChunkOffset(i), from, size);
+        else  // the one short chunk is the snapshot's last: its place and size as constants
+          ShortChunkCopy(g_delta_device + DeltaChunkOffset(kDeltaChunks - 1), from, DeltaChunkSize(kDeltaChunks - 1));
         from += size;
       }
     }
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
-        const u32 bytes = count * kDeltaUnitBytes;
-        std::memcpy(g_delta_device + base + first * kDeltaUnitBytes, from, bytes);
-        from += bytes;
+        u8 *dst = g_delta_device + base + first * kDeltaUnitBytes;
+        for (u32 k = 0; k < count; ++k, dst += kDeltaUnitBytes, from += kDeltaUnitBytes)  // a fixed-size copy a group, inline
+          std::memcpy(dst, from, kDeltaUnitBytes);
       });
     }
   }
@@ -558,7 +636,11 @@ void QueueCapture(DrawCapture *capture) {
       // tw2de (from sa2-nx) (tw2de_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
       const ReplayConstants chain{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty,
                                   g_chain_id};
-      DrawStateLocked(device, call, &chain);
+      // tw2de (2026-12-28, render/native_state.inl): from the object of its state, else the whole way.
+      DrawMesh mesh;
+      NativeNameOfLocked(device, call, mesh);
+      if (!(call.native_name && NativeStateOn() && (NativeRepeatDrawLocked(device, call, chain) || NativeDrawLocked(device, call, chain))))
+        DrawStateLocked(device, call, &chain);
     } else {
       DrawStateLocked(device, call);
     }
@@ -584,6 +666,81 @@ DrawCapture *Capture(u32 device_va, const DrawCall &call) {
   capture->call.up_indices = nullptr;
   lookahead::FillDrawTag(capture->la, bytes);  // TW2 (2026-11-14, tw2de_lookahead)
   return capture;
+}
+
+// tw2de (2026-12-28, from FNXF XIII-LR of 2026-12-12; there from renut_nx_ultimate_base: bangaio-nx's masks, ssasr-nx's sized deltas): the delta
+// from each run's mask of differing chunks. The compare has no branch a chunk, so its loads (the device's lines and
+// the shadow's, which the game's work between two draws pushes out of the L1) overlap instead of each group waiting
+// for its own; the delta's size is then known before a byte is copied, and it is written into the capture at that
+// size: a pooled capture keeps a delta's bytes (about 1 KB at the Ark), not the device's 13 KB. The chunks the
+// per-chunk loop takes, in its order, and the same groups: the render thread reads the same delta (DeviceForDraw).
+// Returns the chunks it took.
+[[gnu::hot]] u32 MaskedDelta(const u8 *bytes, uint64_t vs, uint64_t ps, std::vector<u8> &out, DeltaHeader &h,
+                             uint64_t &delta_bytes) {
+  DeltaChain &c = g_delta;
+  const DeltaRuns &runs = DeltasNarrowOn() ? kDeltaReadRuns : kDeltaAllRuns;
+  uint32_t masks[16];
+  u32 chunks = 0, chunk_bytes = 0;
+  for (u32 r = 0; r < runs.count; ++r) {
+    const DeltaRun &run = runs.run[r];
+    const u32 at = DeltaChunkOffset(run.first);
+    if (run.short_chunk) {
+      const u32 size = DeltaChunkSize(run.first);
+      masks[r] = uint32_t(ShortChunkDiffers(bytes + at, c.shadow + at, size));
+      chunks += masks[r];
+      chunk_bytes += masks[r] * size;
+    } else {
+      masks[r] = tw2de::renut_gpu::Lines64DifferMask(bytes + at, c.shadow + at, run.count);
+      const u32 n = u32(std::popcount(masks[r]));
+      chunks += n;
+      chunk_bytes += n * kDeltaUnitBytes;
+    }
+  }
+  const u32 groups = u32(std::popcount(vs) + std::popcount(ps));
+  const size_t size = sizeof(DeltaHeader) + chunk_bytes + size_t(groups) * kDeltaUnitBytes;
+  // Grown only, with room; nothing reads a delta capture's size (its header says what follows).
+  GrowWithRoom(out, size, 2048);
+  if (out.size() < size)
+    out.resize(size);
+  u8 *const begin = out.data();
+  u8 *to = begin + sizeof(DeltaHeader);
+  for (u32 r = 0; r < runs.count; ++r) {
+    const DeltaRun &run = runs.run[r];
+    const u32 run_at = DeltaChunkOffset(run.first);
+    if (run.short_chunk) {
+      if (masks[r]) {
+        const u32 i = run.first, size = DeltaChunkSize(i);
+        ShortChunkCopy(c.shadow + run_at, bytes + run_at, size);
+        ShortChunkCopy(to, bytes + run_at, size);
+        to += size;
+        h.chunks[i / 64] |= uint64_t(1) << (i % 64);
+      }
+      continue;
+    }
+    for (uint32_t m = masks[r]; m; m &= m - 1) {
+      const u32 k = u32(std::countr_zero(m));
+      const u32 at = run_at + k * kDeltaUnitBytes, i = run.first + k;
+      // Read once (the stores may be to anything, as far as the compiler knows), written twice.
+      u8 chunk[kDeltaUnitBytes];
+      std::memcpy(chunk, bytes + at, kDeltaUnitBytes);
+      std::memcpy(c.shadow + at, chunk, kDeltaUnitBytes);
+      std::memcpy(to, chunk, kDeltaUnitBytes);
+      to += kDeltaUnitBytes;
+      h.chunks[i / 64] |= uint64_t(1) << (i % 64);
+    }
+  }
+  for (const auto [dirty, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}}) {
+    ForEachGroupRun(dirty, [&](u32 first, u32 count) {
+      const u8 *src = bytes + base + first * kDeltaUnitBytes;
+      for (u32 k = 0; k < count; ++k, to += kDeltaUnitBytes, src += kDeltaUnitBytes)  // a fixed-size copy a group, inline
+        std::memcpy(to, src, kDeltaUnitBytes);
+    });
+  }
+  h.vs = vs;
+  h.ps = ps;
+  std::memcpy(begin, &h, sizeof(h));
+  delta_bytes = uint64_t(to - begin);
+  return chunks;
 }
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas): a draw of the chain. Requires g_delta.mutex, held until the capture
@@ -618,52 +775,12 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
     for (auto &mask : device->m_Pending)
       mask = 0;
     std::vector<u8> &out = capture->state;
-    if (out.size() < kDeltaMaxBytes)
-      out.resize(kDeltaMaxBytes);  // once per pooled capture: written below, never cleared
-    u8 *const begin = out.data();
-    u8 *to = begin + sizeof(DeltaHeader);
     DeltaHeader h{};
-    u32 chunks = 0;
-    const DeltaChunkList &list = DeltasNarrowOn() ? kDeltaReadChunks : kDeltaAllChunks;
-    const bool neon = NeonCompareOn();  // tw2de (from sa2-nx) (tw2de_renut_neon_compare)
-    for (u32 k = 0; k < list.count; ++k) {
-      // tw2de (2026-10-24): four whole chunks at a time with one reduction, skipped together when none differs
-      // (about 5 of the 39 chunks a draw compares differ); a group with one that differs goes chunk by chunk below,
-      // so the delta is the same, chunk for chunk.
-      if (k + 4 <= list.count && DeltaChunkSize(list.index[k + 3]) == kDeltaUnitBytes) {
-        const u32 o0 = DeltaChunkOffset(list.index[k]), o1 = DeltaChunkOffset(list.index[k + 1]);
-        const u32 o2 = DeltaChunkOffset(list.index[k + 2]), o3 = DeltaChunkOffset(list.index[k + 3]);
-        if (!tw2de::renut_gpu::Lines64x4Differ(bytes + o0, c.shadow + o0, bytes + o1, c.shadow + o1, bytes + o2,
-                                                c.shadow + o2, bytes + o3, c.shadow + o3, neon)) {
-          k += 3;
-          continue;
-        }
-      }
-      const u32 i = list.index[k];
-      const u32 at = DeltaChunkOffset(i), size = DeltaChunkSize(i);
-      const bool differs = size == kDeltaUnitBytes ? tw2de::renut_gpu::Line64Differs(bytes + at, c.shadow + at, neon)
-                                                   : std::memcmp(bytes + at, c.shadow + at, size) != 0;
-      if (!differs)
-        continue;
-      std::memcpy(c.shadow + at, bytes + at, size);
-      std::memcpy(to, bytes + at, size);
-      to += size;
-      h.chunks[i / 64] |= uint64_t(1) << (i % 64);
-      ++chunks;
-    }
-    for (const auto [dirty, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}}) {
-      ForEachGroupRun(dirty, [&](u32 first, u32 count) {
-        const u32 group_bytes = count * kDeltaUnitBytes;
-        std::memcpy(to, bytes + base + first * kDeltaUnitBytes, group_bytes);
-        to += group_bytes;
-      });
-    }
-    h.vs = vs;
-    h.ps = ps;
-    std::memcpy(begin, &h, sizeof(h));
+    uint64_t delta_bytes = 0;
+    const u32 chunks = MaskedDelta(bytes, vs, ps, out, h, delta_bytes);
     capture->snapshot = SnapshotKind::Delta;
     ++c.deltas;
-    c.bytes += uint64_t(to - begin);
+    c.bytes += delta_bytes;
     c.chunks += chunks;
     c.groups += uint64_t(std::popcount(vs) + std::popcount(ps));
   }
@@ -726,7 +843,8 @@ std::string SnapshotDeltaReport() {
 // about to compare, the device's and the shadow's, asked for at once (prfm: a hint, which cannot fault): the game's own
 // work between two draws pushes them out of the L1, and the compare then waits on them a group at a time (CaptureDelta
 // 9 % of TW2's render thread). Read without the chain's lock: a hint only, the same data.
-REXCVAR_DEFINE_BOOL(tw2de_renut_delta_prefetch, true, "Game/Enhancements",
+// tw2de (2026-12-28): off with the masks (MaskedDelta: its loads overlap by themselves; FNXF XIII-LR: +0.14 ms a frame with both).
+REXCVAR_DEFINE_BOOL(tw2de_renut_delta_prefetch, false, "Game/Enhancements",
                     "Renut's renderer (bangaio-nx's, via renut_nx_ultimate_base): a queued draw first asks for the "
                     "device and shadow lines its delta compares, so their cache misses overlap. A hint: the same data")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -742,6 +860,46 @@ void PrefetchDeltaLines(u32 device_va) {
   }
 }
 
+// tw2de (2026-12-28, from FNXF XIII-LR's and mf2_nx's of 2026-12-26/27): the draw itself, on the thread that makes it, from the state as our setters left it
+// (cpu/tw2de_native_device.cpp): no copy of it, no queue. From its state object (render/native_state.inl), or the whole way, which makes one. False:
+// inside the renderer's own work already (the draw is queued).
+static bool DirectDraw(u32 device_va, const DrawCall &given) {
+  auto *device = GuestPtr<d3d::Device>(device_va);
+  if (!device)
+    return true;
+  const auto *bytes = reinterpret_cast<const u8 *>(device);
+  DrawCall call = given;
+  const render_thread::DirectScope renderer;
+  if (!renderer.Entered())
+    return false;
+  static const d3d::Device *drawn_with = nullptr;  // the constants on the GPU are this device's
+  if (drawn_with != device) {
+    drawn_with = device;
+    g_chain_id = (uint64_t(1) << 63) | ++g_chain_count;
+    g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
+  }
+  g_chain_vs_dirty |= uint64_t(device->m_Pending[0]);
+  g_chain_ps_dirty |= uint64_t(device->m_Pending[1]);
+  for (auto &mask : device->m_Pending)
+    mask = 0;
+  const ReplayConstants live{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty, g_chain_id};
+  tw2de::renut_gpu::CountDrawSource(0);
+  DrawMesh mesh;
+  NativeNameOfLocked(bytes, call, mesh, true);
+  if (call.native_name && NativeStateOn() && (NativeRepeatDrawLocked(bytes, call, live) || NativeDrawLocked(bytes, call, live)))
+    return true;
+  SurfaceSnapshot now;
+  SnapSurfaces(bytes, now);
+  const ScopedSurfaces surfaces(now);
+  NextChainSeq();  // (it follows no draw: nothing of the one before is taken over)
+  g_chain_hint.seq = NextChainSeq();
+  g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);
+  DrawStateLocked(bytes, call, &live);
+  g_chain_hint = {};
+  g_chain_seq = 0;
+  return true;
+}
+
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   static std::atomic<int8_t> prefetch_on{-1};  // tw2de (2026-12-16): tw2de_once.h
   const bool prefetch_deltas = tw2de::OnceFlag(prefetch_on, [] { return REXCVAR_GET(tw2de_renut_delta_prefetch); });
@@ -749,6 +907,8 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
     PrefetchDeltaLines(device_va);
   FlushDeferredVertices(device_va);
   RunReadyCallbacks();
+  if (render_thread::Direct() && DirectDraw(device_va, call))
+    return;
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas): made and queued under the chain's lock.
   std::unique_lock<std::mutex> chain;
   if (DeltasOn())
@@ -849,6 +1009,15 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  if (render_thread::Direct()) {  // tw2de (2026-12-28): at once, no copy of the device
+    if (const render_thread::DirectScope renderer; renderer.Entered()) {
+      SurfaceSnapshot now;
+      SnapSurfaces(device, now);
+      const ScopedSurfaces surfaces(now);
+      ClearStateLocked(device, flags, rect, color, depth, stencil);
+      return;
+    }
+  }
   DrawCapture *args = g_capture_pool.Take();  // tw2de (2026-10-19): pooled, see DrawCapture
   args->state.assign(device, device + d3d::kDeviceSnapshotSize);
   SnapSurfaces(device, args->surfaces);  // tw2de
@@ -877,6 +1046,17 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  if (render_thread::Direct()) {  // tw2de (2026-12-28): at once, no copy of the device
+    if (const render_thread::DirectScope renderer; renderer.Entered()) {
+      SurfaceSnapshot now;
+      SnapSurfaces(device, now);
+      const ScopedSurfaces surfaces(now);
+      const auto *header = GuestPtr<const d3d::BaseTexture>(dest_texture_va);
+      ResolveStateLocked(device, flags, source_rect, dest_texture_va, header ? &header->Format : nullptr, dest_x, dest_y, dest_level, dest_slice,
+                         clear_color, clear_depth, clear_stencil);
+      return;
+    }
+  }
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
   DrawCapture *args = g_capture_pool.Take();  // tw2de (2026-10-19): pooled, see DrawCapture

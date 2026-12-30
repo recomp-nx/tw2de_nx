@@ -225,6 +225,19 @@ namespace plume {
 
 
     Deko3DOptions g_deko3dOptions;
+    bool Deko3DMakeParamBlock(RenderDevice *device, uint32_t bytes, void **cpu, uint64_t *gpu) {
+        Deko3DDevice *d = static_cast<Deko3DDevice *>(device);
+        if (!d || !cpu || !gpu)
+            return false;
+        DkMemBlock block = d->makeBlock(alignUp(bytes, DK_MEMBLOCK_ALIGNMENT),
+                                        DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, "draw parameters");
+        if (!block)
+            return false;
+        *cpu = dkMemBlockGetCpuAddr(block);
+        *gpu = dkMemBlockGetGpuAddr(block);
+        return *cpu != nullptr;
+    }
+
     void Deko3DSetOptions(const Deko3DOptions &options) { g_deko3dOptions = options; }
 
     static Deko3DShaderCacheLookup g_cacheLookup;
@@ -1012,8 +1025,8 @@ namespace plume {
             // size at the view's first level; the depth of a 3D image there, else the view's layers (all from its first
             // when it names no count). tools/deko3d_glsl_opt.py's txq verify (constant 908 = 2) checks it on the GPU.
             const uint32_t id = descriptorIndex - imageFirst;
-            if (imageSizes.size() <= id)
-                imageSizes.resize(id + 1);
+            if (imageSizes.size() <= id)  // tw2de (2026-12-29): large at once, the second thread reads it (tw2de_renut_record.cpp)
+                imageSizes.resize(std::max<size_t>(id + 1, 16384));
             const uint32_t m = view.mipLevelOffset;
             const uint32_t w = std::max(1u, t->desc.width >> m), h = std::max(1u, t->desc.height >> m);
             const DkImageType type = view.type != DkImageType_None ? view.type : t->type;

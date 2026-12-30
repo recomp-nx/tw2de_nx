@@ -1,5 +1,7 @@
 // tw2de: the boot-time choice between tw2de's native renderer and Renut's (tw2de_renut_select.h).
 #include "renut_engine/gpu/tw2de_renut_select.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <algorithm>
 #include <string>
@@ -40,7 +42,8 @@ bool LatchActive() {
     return true;
   }();
 #else
-  static const bool active = REXCVAR_GET(tw2de_renderer) == "renut";
+  static std::atomic<int8_t> active_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool active = rex::OnceFlag(active_once_, [&] { return bool(REXCVAR_GET(tw2de_renderer) == "renut"); });
 #endif
   g_active = active ? 1 : -1;
   return active;
@@ -50,7 +53,8 @@ bool LatchActive() {
 int8_t g_hook_time = 0;
 thread_local uint32_t t_hook_depth = 0;
 bool LatchHookTime() {
-  static const bool on = REXCVAR_GET(tw2de_diag_hook_time);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_hook_time)); });
   g_hook_time = on ? 1 : -1;
   return on;
 }

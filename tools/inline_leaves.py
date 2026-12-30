@@ -86,6 +86,11 @@ def parse_functions(files, max_ins, hot=None, hot_max=0):
                 continue
             if 'static ' in text or 'thread_local' in text or 'REX_HOT_' in text or 'tw2de_' in text:
                 continue
+            # tw2de (from FNXF XIII-2's 2026-11-18): a function declared inside the body (the generator's `{ void rex_spin_hint();
+            # rex_spin_hint(); }` for db16cyc) has C linkage in the original (extern "C") and C++ linkage in a
+            # static inline copy: an undefined reference at link time.
+            if 'rex_spin_hint' in text or re.search(r'\{ void \w+\(\);', text):
+                continue
             leaves[name] = (path, body)
     return leaves
 

@@ -40,8 +40,9 @@ void atomic_store_release(int32_t new_value, volatile int32_t* value);
 // of the app's LTO link). The __atomic builtins with sequentially consistent ordering: acquire/release exclusives
 // and no trailing barrier, where the legacy __sync builtins end with `dmb ish` (GCC PR 65697).
 namespace detail {
+// tw2de (2026-12-23, from FNXF XIII-LR's of 2026-12-20, mf2_nx's): the run-time test only with REX_ATOMIC_LEGACY_BARRIER_SWITCH (nothing in LR sets the byte).
 [[gnu::always_inline]] inline void LegacyBarrier() {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(REX_ATOMIC_LEGACY_BARRIER_SWITCH)
   if (g_rex_atomic_legacy_barrier) [[unlikely]] {
     __asm__ __volatile__("dmb ish" ::: "memory");
   }

@@ -75,6 +75,7 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         memory_switch.cpp             # rex::memory API on top of the core
         seh_switch.cpp                # SEH interface; faults inside SEH scopes are fatal
         switch_libc_supplement.c      # pread, pwrite and friends: newlib declares them, libnx does not
+        quiet_text_switch.cpp         # tw2de (2026-12-23, from FNXF XIII-LR): rex/ppc/byte_loops.h's shared text routines in assembly
     )
 elseif(UNIX)
     # Linux (the code generator only).

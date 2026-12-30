@@ -3,6 +3,7 @@
 //
 // tw2de_native_reverb off: the game's function, as before. AArch64 (the Switch) only.
 #include <rex/cvar.h>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <rex/hook.h>
 #include <rex/logging.h>
 
@@ -24,7 +25,8 @@ REX_EXTERN(__imp__sub_82968720);
 
 extern "C" REX_FUNC(sub_82968720) {
   // The native form never writes FPCR: only where the flush mode is not switched (switch_flush_mode_fixed).
-  static const bool on = REXCVAR_GET(tw2de_native_reverb) && rex::ppc::g_flush_mode_fixed;
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_native_reverb) && rex::ppc::g_flush_mode_fixed); });
   if (on) {
     const int32_t channels = ctx.r6.s32;
     const uint32_t frames = ctx.r7.u32;

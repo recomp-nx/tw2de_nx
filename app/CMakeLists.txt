@@ -49,8 +49,22 @@ if(TW2DE_LTO)
     # with each function too): no fused multiply-add (the guest's float results), no outline atomics.
     add_link_options(-flto=auto ${TW2DE_OPT_FLAG} -fipa-pta -ffp-contract=off -fno-strict-aliasing
                      -mno-outline-atomics)
+    # tw2de (2026-12-30, from mf2_nx 2026-12-20): GCC 15's incremental LTO (devkitA64 is GCC 16.1). The link's
+    # code generation (LTRANS) results are cached per partition in <build folder>/lto-cache, a folder that must exist
+    # (made here, at configure time); a partition the next link produces again is taken from the cache instead of
+    # being compiled. The whole-program analysis (WPA, one thread, with -fipa-pta) still runs at every link.
+    # -flto-partition=cache: GCC's partitioning made for the cache (related symbols kept together, so a small change
+    # touches few partitions); the default is "balanced". -flto-incremental-cache-size: entries (one a partition)
+    # after which the oldest are pruned, a soft limit: 512 is about four links' partitions (128 each by default).
+    # Several links may share the cache (GCC locks it). TW2DE_LTO_INCREMENTAL=OFF: the links as before.
+    option(TW2DE_LTO_INCREMENTAL "With TW2DE_LTO: cache the link's code generation per partition (GCC -flto-incremental)" ON)
+    if(TW2DE_LTO_INCREMENTAL)
+        set(TW2DE_LTO_CACHE "${CMAKE_BINARY_DIR}/lto-cache")
+        file(MAKE_DIRECTORY "${TW2DE_LTO_CACHE}")
+        add_link_options("-flto-incremental=${TW2DE_LTO_CACHE}" -flto-incremental-cache-size=512 -flto-partition=cache)
+    endif()
 endif()
-message(STATUS "tw2de: optimisation ${TW2DE_OPT_FLAG}, link-time optimisation ${TW2DE_LTO}")
+message(STATUS "tw2de: optimisation ${TW2DE_OPT_FLAG}, link-time optimisation ${TW2DE_LTO} (incremental: ${TW2DE_LTO_INCREMENTAL})")
 
 # tw2de (2026-10-21): profile-guided optimisation (src/pgo_switch.h). TW2DE_PGO=generate: every target (set before the SDK is added, so its targets too) compiled
 # and linked with -fprofile-generate (the counts go to /switch/tw2de_nx/pgo on the SD card); TW2DE_PGO=use: with
@@ -74,6 +88,15 @@ endif()
 # The release cannot number them too: GCC crashes at -fprofile-use on a file with a C++ thunk when it does
 # (read_thunk_profile; threading_posix.cpp, "internal compiler error: Segmentation fault").
 set(TW2DE_PGO_ID --param=profile-func-internal-id=1 -ftest-coverage)
+# tw2de (2026-12-23, from FNXF XIII-LR): app/indirect_census_on.txt: a diagnostic build, every indirect call of the game
+# reports its target (tools/indirect_calls.py, cpu/tw2de_indirect_census.cpp). app/cold_traps_off.txt: the trap helper as
+# the generator writes it (tools/pch_cold_traps.py).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/indirect_census_on.txt")
+    add_compile_definitions(REX_INDIRECT_CENSUS_ON=1)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cold_traps_off.txt")
+    add_compile_definitions(REX_TRAP_ATTR=)
+endif()
 if(TW2DE_PGO STREQUAL "generate")
     # 2026-10-22: no value profiling (-fno-profile-values): its indirect-call profiler in devkitA64's prebuilt libgcov
     # reads its thread-local through TPIDR_EL0, which Horizon does not set for homebrew (libnx's TLS is behind
@@ -159,7 +182,13 @@ set(TW2DE_SOURCES
     src/cpu/tw2de_switch_ui.cpp  # TW2 (2026-11-14): the game's interface for the Switch (pack0.dzip's patched view)
     src/cpu/tw2de_switch_ui_core.cpp
     src/cpu/tw2de_render_frame.cpp  # TW2 (2026-11-12): the render thread's refresh frames (the black frames)
+    src/cpu/tw2de_native_device.cpp  # tw2de (2026-12-28): Direct3D's setters
+    src/cpu/tw2de_native_draw_list.cpp  # tw2de (2026-12-29): the scene's list of things to draw
+    src/cpu/tw2de_native_visibility.cpp  # tw2de (2026-12-28): the two visibility walks of the scene
     src/cpu/tw2de_native_reverb.cpp  # TW2 (2026-11-14): FMOD's reverb (sub_82968720) as native code
+    src/cpu/tw2de_native_pose.cpp  # TW2 (2026-12-23): the animation jobs' poses, bone matrices and palettes as native code
+    src/cpu/tw2de_indirect_census.cpp  # TW2 (2026-12-23): tw2de_diag_indirect_census (a build with app/indirect_census_on.txt)
+    src/cpu/tw2de_native_mix.cpp  # TW2 (2026-12-23): five functions of FMOD's mixer as native code
     src/cpu/tw2de_scene_size.cpp  # TW2 (2026-11-14): the game's 3D scene at another size (sub_82EF0328)
     src/cpu/tw2de_camera_speed.cpp  # TW2 (2026-11-16): the camera's input from the right stick scaled (sub_82E7A208)
     src/cpu/tw2de_job_check.cpp  # TW2 (2026-11-12): diagnostic of the job worker crash (tw2de_diag_jobs)
@@ -217,6 +246,33 @@ if(TW2DE_PORTABLE_FP)
     message(STATUS "tw2de: TW2DE_PORTABLE_FP: the portable instruction helpers (diagnostic)")
 endif()
 
+# tw2de (2026-12-23, from FNXF XIII-LR): the prefetch rules in the generated code (tools/prefetch_ahead.py,
+# app/config/prefetch_ahead.txt, from the memtrace search on two Xenia recordings), compiled in with no run-time test.
+# OFF: the statements are nothing. TW2DE_PREFETCH_AHEAD_L2: every rule's line into the L2 only.
+option(TW2DE_PREFETCH_AHEAD "The prefetch rules in the generated code" ON)
+option(TW2DE_PREFETCH_AHEAD_L2 "With TW2DE_PREFETCH_AHEAD: every rule's line into the L2 only (a measurement)" OFF)
+# tw2de (2026-12-23, from FNXF XIII-LR): two run-time switches of the generated code fixed at compile time (each was a load
+# and a test at every site; tools/msr_fences.py, tools/guest_cas.py). Each option brings its run-time form back.
+option(TW2DE_GUEST_ATOMIC_LOCK_SWITCH "Diagnostic: the run-time guest lock mode (tw2de_guest_atomic_lock); OFF: mode 0" OFF)
+option(TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH "Diagnostic: the run-time dmb after the guest's atomic pairs (g_rex_atomic_legacy_barrier)" OFF)
+foreach(_t tw2de tw2de_recomp)
+    if(TARGET ${_t} AND TW2DE_GUEST_ATOMIC_LOCK_SWITCH)
+        target_compile_definitions(${_t} PRIVATE REX_GUEST_ATOMIC_LOCK_SWITCH=1)
+    endif()
+    if(TARGET ${_t} AND TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH)
+        target_compile_definitions(${_t} PRIVATE REX_ATOMIC_LEGACY_BARRIER_SWITCH=1)
+    endif()
+endforeach()
+foreach(_t tw2de tw2de_recomp)
+    if(TARGET ${_t} AND TW2DE_PREFETCH_AHEAD)
+        target_compile_definitions(${_t} PRIVATE TW2DE_PREFETCH_AHEAD=1)
+        if(TW2DE_PREFETCH_AHEAD_L2)
+            target_compile_definitions(${_t} PRIVATE TW2DE_PREFETCH_AHEAD_L2=1)
+        endif()
+    endif()
+endforeach()
+message(STATUS "tw2de: prefetch rules ${TW2DE_PREFETCH_AHEAD} (L2 only: ${TW2DE_PREFETCH_AHEAD_L2})")
+
 target_include_directories(tw2de PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/src/core"
     "${REXSDK_DIR}/thirdparty/stb")  # tw2de (2026-10-25): stb_image for the language pack's glyphs
 # tw2de (2026-10-23): native zlib for the game's decompression (src/cpu/tw2de_native_zlib.cpp).
@@ -251,9 +307,7 @@ if(EXISTS "${TW2DE_ICON_PNG}")
         DEPENDS "${TW2DE_ICON_PNG}" "${TW2DE_ICON_SCRIPT}"
         COMMENT "Making the NRO's icon from app/icon/icon.png"
         VERBATIM)
-    add_custom_target(tw2de_icon DEPENDS "${TW2DE_ICON}")
-    add_dependencies(tw2de tw2de_icon)
-    set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")
+    set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")  # tw2de (2026-12-30): a dependency of the NRO's step, not of the link
 elseif(EXISTS "${TW2DE_ICON}")
     set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")
 endif()
@@ -262,8 +316,8 @@ if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/icon")
 endif()
 # tw2de (2026-11-06): the port's own files in the NRO's romfs (src/tw2de_romfs.h): the repository's tex folder
 # as romfs:/tex, and Renut's own shaders' DKSH (made with uam at build time: gpu.cmake renut_host_shader) as
-# romfs:/shaders. Copied into a staging folder before each packaging; a changed or new file in tex relinks
-# (LINK_DEPENDS, the folder a configure dependency), a changed shader is compiled again (a dependency of the target).
+# romfs:/shaders. Copied into a staging folder before each packaging; a changed or new file in tex, or a
+# changed shader, packs the NRO again (the folder is a configure dependency).
 # Not game data: that never goes in the NRO (the game's shaders are translated and compiled on the console).
 set(TW2DE_TEX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tex")
 set(TW2DE_ROMFS_DIR "${CMAKE_CURRENT_BINARY_DIR}/romfs")
@@ -275,7 +329,6 @@ if(IS_DIRECTORY "${TW2DE_TEX_DIR}" OR TW2DE_ROMFS_SHADER_FILES)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${TW2DE_ROMFS_DIR}")
     if(IS_DIRECTORY "${TW2DE_TEX_DIR}")
         file(GLOB TW2DE_TEX_FILES CONFIGURE_DEPENDS "${TW2DE_TEX_DIR}/*")
-        set_property(TARGET tw2de APPEND PROPERTY LINK_DEPENDS ${TW2DE_TEX_FILES})
         list(APPEND TW2DE_ROMFS_STAGE
             COMMAND "${CMAKE_COMMAND}" -E copy_directory "${TW2DE_TEX_DIR}" "${TW2DE_ROMFS_DIR}/tex")
     endif()
@@ -286,15 +339,20 @@ if(IS_DIRECTORY "${TW2DE_TEX_DIR}" OR TW2DE_ROMFS_SHADER_FILES)
     else()
         message(STATUS "tw2de: no TW2DE_UAM (the PC uam, build_switch.py): Renut's shaders are compiled on the console")
     endif()
-    add_custom_command(TARGET tw2de POST_BUILD ${TW2DE_ROMFS_STAGE}
+    # tw2de (2026-12-30, from mf2_nx): staged in a step of its own (a stamp file), before the NRO's step and not after the
+    # link: a changed shader or tex file packs the NRO again with no link.
+    set(TW2DE_ROMFS_STAMP "${CMAKE_CURRENT_BINARY_DIR}/romfs.stamp")
+    add_custom_command(OUTPUT "${TW2DE_ROMFS_STAMP}" ${TW2DE_ROMFS_STAGE}
+        COMMAND "${CMAKE_COMMAND}" -E touch "${TW2DE_ROMFS_STAMP}"
+        DEPENDS ${TW2DE_TEX_FILES} ${TW2DE_ROMFS_SHADER_FILES}
         COMMENT "Staging the NRO's romfs (tex, shaders)"
         VERBATIM)
-    set(TW2DE_ROMFS_ARG ROMFS "${TW2DE_ROMFS_DIR}")
+    set(TW2DE_ROMFS_ARG ROMFS "${TW2DE_ROMFS_DIR}" ROMFS_DEPENDS "${TW2DE_ROMFS_STAMP}")
 endif()
 rexglue_switch_add_nro(tw2de
     NAME "TW2DE NX"
     AUTHOR "recomp-nx"
-    VERSION "0.3.0"
+    VERSION "0.4.0"
     ${TW2DE_ICON_ARG}
     ${TW2DE_ROMFS_ARG})
 

@@ -7,6 +7,7 @@
  */
 
 #include <cstdio>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <string>
 #include <vector>
 #include <rex/audio/xma/decoder.h>
@@ -350,7 +351,8 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
     }
   }
   {  // TW2 (2026-11-13, audio_switch_record_s)
-    static const int record_s = REXCVAR_GET(audio_switch_record_s);
+    static std::atomic<uint64_t> record_s_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const int record_s = rex::OnceValue<int>(record_s_once_, [&] { return REXCVAR_GET(audio_switch_record_s); });
     if (record_s > 0) {
       static std::vector<s16> recorded;
       static size_t wanted = 0;

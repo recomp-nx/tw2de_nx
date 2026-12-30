@@ -18,11 +18,11 @@ namespace rex::ui::switch_saltynx {
 // and the cheap part (searching for the marker again in the already mapped page) goes before the IPC.
 void Start();
 
-// Once per second, with the last second's FPS, their average, the resolution being presented and the
-// number of frames since startup. It publishes both things (FPS and resolution) and, if the block is
+// Once per second, with the last second's FPS, their average and the resolution being presented (the number
+// of frames is Beat's). It publishes both things (FPS and resolution) and, if the block is
 // missing, hooks it up again. Calling it from the very start is what makes the overlay show data on
 // the first splash screen and work when opened later.
-void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames);
+void Update(double fps_second, double fps_average, uint32_t width, uint32_t height);
 
 // On every presentation: the overlay clears the "alive" and resolution markers and only waits
 // 100 ms for the game to set them again. It also fills in the frame time, from which the FPS
@@ -50,7 +50,7 @@ ReverseStateNx ReverseState();
 #else
 
 inline void Start() {}
-inline void Update(double, double, uint32_t, uint32_t, uint64_t) {}
+inline void Update(double, double, uint32_t, uint32_t) {}
 inline void Beat(uint32_t, uint32_t) {}
 inline void Enable(bool) {}
 inline bool BaseMode(bool real) { return real; }

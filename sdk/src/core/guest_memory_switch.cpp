@@ -400,6 +400,18 @@ void ReleaseChunk(const Chunk& c) {
     free(c.backing);
 }
 
+/*
+ * tw2de (2026-12-28, from fnxf_xiii_lr): the kernel places the pages with the threads' local regions (eight threads a page) itself, at
+ * random in a region of 64 GB that nothing tells the address of. It knows no reservation: with the window in that region, a thread made
+ * later could get its page in the middle of the window, for good. What was to be mapped there was refused then (0xD401). This thread's own
+ * page is in that region too, so a place 64 GB away from it is out of it.
+ */
+bool AwayFromThreadPages(uint64_t at, uint64_t size) {
+    constexpr uint64_t kRegion = 0x1000000000ull;
+    const uint64_t own = reinterpret_cast<uint64_t>(armGetTls());
+    return at >= own + kRegion || at + size + kRegion <= own;
+}
+
 }  // namespace
 
 extern "C" {
@@ -410,7 +422,16 @@ uint8_t* RexGmInit(size_t size) {
     if (s.base) return s.base;
 
     virtmemLock();
-    s.base = static_cast<uint8_t*>(virtmemFindAslr(size, kBlockSize));
+    /*
+     * tw2de (2026-12-28, from fnxf_xiii_lr of 2026-12-12): the second argument of virtmemFindAslr is a guard, not an alignment: the window
+     * was never on a 2 MB boundary, its 2 MB chunks never lined up with their physical addresses, and the kernel used 4 KB pages for all of
+     * the game's memory. 2 MB more is asked for and the base rounded up. The view at 0xE0000000 maps 0x1000 further on (xmemory.cpp): it
+     * stays on 4 KB pages.
+     */
+    uintptr_t found = 0;
+    for (int i = 0; i < 400 && !(found && AwayFromThreadPages(found, size + kBlockSize)); i++)
+        found = reinterpret_cast<uintptr_t>(virtmemFindAslr(size + kBlockSize, kBlockSize));
+    if (found) s.base = reinterpret_cast<uint8_t*>(AlignUp(found, kBlockSize));
     if (s.base) s.reservation = virtmemAddReservation(s.base, size);
     virtmemUnlock();
 
@@ -425,7 +446,8 @@ uint8_t* RexGmInit(size_t size) {
      * chunk is committed). The 39-bit address space has it; without it the shadows are placed as before.
      */
     virtmemLock();
-    s.shadow_base = static_cast<uint8_t*>(virtmemFindCodeMemory(size, kBlockSize));
+    for (int i = 0; i < 400 && !(s.shadow_base && AwayFromThreadPages(reinterpret_cast<uint64_t>(s.shadow_base), size)); i++)
+        s.shadow_base = static_cast<uint8_t*>(virtmemFindCodeMemory(size, kBlockSize));
     if (s.shadow_base) s.shadow_reservation = virtmemAddReservation(s.shadow_base, size);
     virtmemUnlock();
     if (!s.shadow_reservation) s.shadow_base = nullptr;

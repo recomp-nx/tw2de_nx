@@ -4,6 +4,7 @@
 // sub_8272BC28 and the others), logged once for each key and call chain: the key and the guest return addresses
 // (lr, then each frame's saved lr at [back chain - 8]).
 #include <rex/cvar.h>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <rex/hook.h>
 #include <rex/logging.h>
 
@@ -63,14 +64,16 @@ void NoteKey(const uint8_t *base, uint32_t key, uint32_t lr, uint32_t sp) {
 namespace tw2de {
 // sub_8272BC28's hook (tw2de_switch_texts.cpp): its key and caller, before the lookup.
 void NoteTextLookup(const uint8_t *base, uint32_t key, uint32_t lr, uint32_t sp) {
-  static const bool diag = REXCVAR_GET(tw2de_diag_text_keys);
+  static std::atomic<int8_t> diag_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool diag = rex::OnceFlag(diag_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_text_keys)); });
   if (diag)
     NoteKey(base, key, lr, sp);
 }
 }  // namespace tw2de
 
 extern "C" REX_FUNC(sub_8270F178) {
-  static const bool diag = REXCVAR_GET(tw2de_diag_text_keys);
+  static std::atomic<int8_t> diag_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool diag = rex::OnceFlag(diag_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_text_keys)); });
   if (diag)
     NoteKey(base, ctx.r4.u32, uint32_t(ctx.lr), ctx.r1.u32);
   __imp__sub_8270F178(ctx, base);
@@ -105,7 +108,8 @@ std::string GuestString(const uint8_t *base, uint32_t ea) {
 }  // namespace
 
 extern "C" REX_FUNC(sub_829A42B0) {
-  static const bool diag = REXCVAR_GET(tw2de_diag_script_calls);
+  static std::atomic<int8_t> diag_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool diag = rex::OnceFlag(diag_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_script_calls)); });
   const uint32_t out = ctx.r5.u32, vm = ctx.r6.u32;
   __imp__sub_829A42B0(ctx, base);
   if (!diag || !ctx.r3.u32 || !out)
@@ -121,7 +125,8 @@ extern "C" REX_FUNC(sub_829A42B0) {
     if (base[entry] == 1)
       name = GuestString(base, Load32(base, entry + 12));
   }
-  static const bool dump = REXCVAR_GET(tw2de_diag_script_dump);
+  static std::atomic<int8_t> dump_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool dump = rex::OnceFlag(dump_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_script_dump)); });
   if (dump && (name == "getResourceString" || name == "createTipsWindowById") && t_invoke_pc) {
     const uint32_t sp = Load32(base, vm + 0x958), pc = t_invoke_pc;
     const std::string arg = GuestPointer(sp) ? GuestString(base, Load32(base, sp + 4)) : std::string("?");
@@ -166,7 +171,8 @@ REXCVAR_DEFINE_BOOL(tw2de_no_outerworld_prompts, true, "Game/Enhancements",
 extern "C" REX_FUNC(sub_829A9110) {
   const uint32_t vm = ctx.r3.u32, pc = ctx.r5.u32;
   t_invoke_pc = pc;
-  static const bool skip = REXCVAR_GET(tw2de_no_outerworld_prompts);
+  static std::atomic<int8_t> skip_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool skip = rex::OnceFlag(skip_once_, [&] { return bool(REXCVAR_GET(tw2de_no_outerworld_prompts)); });
   static constexpr uint8_t kCall[] = {0x13, 0x02, 0x04, 0xB8, 0x02, 0x00, 0xB3, 0x02, 0x05, 0x10, 0x18, 0xB3, 0x01, 0xF2};
   static constexpr uint8_t kState30[] = {0x10, 0x1E, 0xB3, 0x01, 0xF2, 0xA7};
   if (skip && base[pc] == 0xB8 && base[pc + 1] == 0x02 && base[pc + 2] == 0x00 &&
@@ -201,7 +207,8 @@ REX_EXTERN(__imp__sub_827F5490);
 extern "C" REX_FUNC(sub_827F5490) {
   const uint32_t menu = ctx.r3.u32, level = ctx.r4.u32;
   __imp__sub_827F5490(ctx, base);
-  static const bool trim = REXCVAR_GET(tw2de_title_menu_trim);
+  static std::atomic<int8_t> trim_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool trim = rex::OnceFlag(trim_once_, [&] { return bool(REXCVAR_GET(tw2de_title_menu_trim)); });
   if (!trim || level != 1)
     return;
   const uint32_t root = Load32(base, menu + 0x44);
@@ -243,7 +250,8 @@ REX_EXTERN(__imp__sub_827903A8);
 extern "C" REX_FUNC(sub_827903A8) {
   const uint32_t menu = ctx.r3.u32;
   __imp__sub_827903A8(ctx, base);
-  static const bool trim = REXCVAR_GET(tw2de_settings_menu_trim);
+  static std::atomic<int8_t> trim_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool trim = rex::OnceFlag(trim_once_, [&] { return bool(REXCVAR_GET(tw2de_settings_menu_trim)); });
   if (!trim || !GuestPointer(menu))
     return;
   const uint32_t count = Load32(base, menu + 0xB8);

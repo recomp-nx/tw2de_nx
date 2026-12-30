@@ -2,6 +2,7 @@
  * @file    gpu/backend/render_thread.cpp
  */
 #include "renut_engine/gpu/render/draw.h"  // tw2de (2026-11-05): rtw ([rtwork])
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/lookahead.h"  // TW2 (2026-11-14, tw2de_lookahead)
 
@@ -237,6 +238,79 @@ void Execute(Item &item) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// tw2de (2026-12-28, from FNXF XIII-LR's of 2026-12-27): render_thread.h Direct.
+// g_exec is the renderer: whoever holds it is "the render thread" (t_render_thread) until it lets go. g_left are the items
+// of threads that found it taken, and those the running work asked for: the holder runs them in order. No item is lost:
+// a thread counts its item in g_left_count and then tries g_exec; the holder lets go and then reads the count (a full
+// barrier between the two on both sides), so one of them sees the other.
+// ---------------------------------------------------------------------------
+std::mutex g_exec;
+std::mutex g_left_mutex;
+std::vector<Item> g_left;  // under g_left_mutex
+std::atomic<uint32_t> g_left_count{0};
+
+void DirectLeave(Item &&item) {
+  std::lock_guard lock(g_left_mutex);
+  g_left.push_back(std::move(item));
+  g_left_count.store(uint32_t(g_left.size()), std::memory_order_relaxed);
+}
+
+// The holder's: everything left, in order. An item may leave more.
+void DirectRunLeft() {
+  if (g_left_count.load(std::memory_order_relaxed) == 0) [[likely]]
+    return;
+  std::vector<Item> batch;
+  for (;;) {
+    batch.clear();
+    {
+      std::lock_guard lock(g_left_mutex);
+      batch.swap(g_left);
+      g_left_count.store(0, std::memory_order_relaxed);
+    }
+    if (batch.empty())
+      return;
+    for (Item &item : batch)
+      Execute(item);
+  }
+}
+
+// After g_exec was let go, or an item was left: the items nobody runs yet.
+void DirectSweep() {
+  for (;;) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_left_count.load(std::memory_order_relaxed) == 0 || !g_exec.try_lock())
+      return;
+    t_render_thread = true;
+    g_item_start = Clock::now();
+    DirectRunLeft();
+    g_busy += Clock::now() - g_item_start;
+    t_render_thread = false;
+    g_exec.unlock();
+  }
+}
+
+void DirectPush(Item &&item) {
+  if (t_render_thread) {  // the running work's own: after it
+    DirectLeave(std::move(item));
+    return;
+  }
+  if (!g_exec.try_lock()) {
+    DirectLeave(std::move(item));
+    DirectSweep();
+    return;
+  }
+  t_render_thread = true;
+  g_item_start = Clock::now();
+  DirectRunLeft();
+  Execute(item);
+  DirectRunLeft();
+  g_busy += Clock::now() - g_item_start;
+  t_render_thread = false;
+  g_exec.unlock();
+  DirectSweep();
+}
+
 // TW2 (2026-11-12, port 105, tw2de_renut_lockfree_queue): Run with the ring. The items are taken in order as long as
 // they are published, at most kRingRun before the done bookkeeping; with none ready the thread does its idle work
 // (RequestIdleWork), then says it is going to sleep (g_waiting), looks once more, and sleeps in g_work_cv under g_mutex:
@@ -245,8 +319,10 @@ void Execute(Item &item) {
 // the wait.
 constexpr size_t kRingRun = 256;
 void RunRing() {
-  static const bool batch_clock = REXCVAR_GET(tw2de_renut_batch_clock);
-  static const bool prefetch = REXCVAR_GET(tw2de_renut_prefetch_next);
+  static std::atomic<int8_t> batch_clock_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool batch_clock = rex::OnceFlag(batch_clock_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_batch_clock)); });
+  static std::atomic<int8_t> prefetch_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool prefetch = rex::OnceFlag(prefetch_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_prefetch_next)); });
   uint64_t pos = g_dequeue.load(std::memory_order_relaxed);
   for (;;) {
     if (!RingReady(pos)) {
@@ -376,12 +452,14 @@ void Run() {
     // first loading screen (a game thread's hook waits on the lock while the render thread's next item waits on it):
     // each item takes the lock on its own, as before.
     Clock::time_point start = Clock::now();
-    static const bool batch_clock = REXCVAR_GET(tw2de_renut_batch_clock);
+    static std::atomic<int8_t> batch_clock_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const bool batch_clock = rex::OnceFlag(batch_clock_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_batch_clock)); });
     if (batch_clock) {
       // tw2de (2026-10-20, from sa2-nx): the batch's start for every item (QueueFrame's item counts its frame up to itself from
       // there and leaves the rest of the batch to the next frame), one clock read at the end.
       g_item_start = start;
-      static const bool prefetch = REXCVAR_GET(tw2de_renut_prefetch_next);
+      static std::atomic<int8_t> prefetch_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+      const bool prefetch = rex::OnceFlag(prefetch_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_prefetch_next)); });
       const size_t n = batch.size();
       for (size_t i = 0; i < n; ++i) {
         if (prefetch && i + 1 < n)
@@ -420,6 +498,10 @@ void Start() {
     InstallLateInput();  // tw2de (2026-10-19, tw2de_late_input): the delay function (it reads the key per frame)
     std::lock_guard lock(g_mutex);
     g_running = true;
+    if constexpr (Direct()) {  // tw2de (2026-12-28): no thread
+      if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("[renut] no render thread: the drawing thread records its draws itself");
+      return;
+    }
     // TW2 (port 105, tw2de_renut_lockfree_queue): latched before the thread is made and before g_started's release;
     // the ring, each slot free for its position.
     g_lockfree = REXCVAR_GET(tw2de_renut_lockfree_queue);
@@ -509,6 +591,10 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
           const void *prefetch1 = nullptr, bool draw = false, int32_t tag_offset = kNoTag) {
   if (!g_started.load(std::memory_order_acquire)) [[unlikely]]
     Start();
+  if constexpr (Direct()) {  // tw2de (2026-12-28)
+    DirectPush(Item{std::move(work), locked, kNoTag, {}});
+    return;
+  }
   if (LockfreeOn()) {  // TW2 (port 105, tw2de_renut_lockfree_queue)
     Item item{std::move(work), locked, tag_offset, {prefetch0, prefetch1}};
     if (g_accepting.load(std::memory_order_acquire) && PushRing(std::move(item), draw))
@@ -538,6 +624,28 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
 }
 
 } // namespace
+
+DirectScope::DirectScope() : entered_(!t_render_thread) {
+  if (!entered_)
+    return;
+  if (!g_started.load(std::memory_order_acquire)) [[unlikely]]
+    Start();
+  g_exec.lock();
+  t_render_thread = true;
+  DirectRunLeft();
+  ++g_item_serial;
+  State().mutex.lock();
+}
+
+DirectScope::~DirectScope() {
+  if (!entered_)
+    return;
+  State().mutex.unlock();
+  DirectRunLeft();
+  t_render_thread = false;
+  g_exec.unlock();
+  DirectSweep();
+}
 
 void Queue(std::function<void()> work) {
   Push(std::move(work), true);
@@ -652,6 +760,16 @@ std::string DescribeForFenceWait(FenceWaitState *state) {
 }
 
 bool WaitForFenceProgress(std::chrono::milliseconds timeout) {
+  // tw2de (2026-12-28, from FNXF XIII-LR's of 2026-12-27): the renderer's idle work (RequestIdleWork), a part at a time, by a thread that would wait here.
+  if (Direct() && g_idle_work.load(std::memory_order_relaxed) && !t_render_thread && g_exec.try_lock()) {
+    t_render_thread = true;
+    if (!StepDeferredMemExportsIdle())
+      g_idle_work.store(false, std::memory_order_relaxed);
+    t_render_thread = false;
+    g_exec.unlock();
+    DirectSweep();
+    timeout = std::chrono::milliseconds(0);
+  }
   std::unique_lock lock(g_mutex);
   if (!g_running || g_stopping)
     return false;
@@ -789,6 +907,17 @@ uint64_t FramesDone() {
 }
 
 void Drain() {
+  if constexpr (Direct()) {  // tw2de (2026-12-28): once the renderer was free, all that was left has run
+    if (t_render_thread)
+      return;
+    g_exec.lock();
+    t_render_thread = true;
+    DirectRunLeft();
+    t_render_thread = false;
+    g_exec.unlock();
+    DirectSweep();
+    return;
+  }
   std::unique_lock lock(g_mutex);
   if (!g_running || std::this_thread::get_id() == g_thread_id)
     return;

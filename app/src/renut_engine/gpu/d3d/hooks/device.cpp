@@ -14,6 +14,7 @@
  * (BlockOnFence_hook), and Swap waits when the game gets a frame too far ahead.
  */
 #include <rex/frame_latency.h>  // tw2de (2026-10-19)
+#include "cpu/tw2de_native_setters.h"  // tw2de (2026-12-28): StateChanged
 #include "renut_engine/display_sync.h"
 #include "renut_engine/frame_interval.h"  // tw2de (2026-10-25)
 #include "renut_engine/frame_timing.h"    // tw2de (2026-11-05, tw2de_diag_vsync_timing)
@@ -1491,6 +1492,7 @@ ScalerSource ReadScalerSource(const u8 *device, u32 parameters) {
 }
 
 void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
+  tw2de::native::StateChanged();  // tw2de (2026-12-28): a frame's first name is made anew
   NoteSwapForCommandBuffers();  // tw2de (2026-11-08, diagnostic)
   // tw2de (2026-11-09, tw2de_fix_load_fade): a frame drawn from the field's unplaced camera after a loaded save's
   // chapter screen is shown black (cpu/tw2de_load_fade_fix.cpp).

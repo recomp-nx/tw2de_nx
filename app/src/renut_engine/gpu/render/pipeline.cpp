@@ -2,6 +2,7 @@
  * @file    gpu/render/pipeline.cpp
  */
 #include "renut_engine/gpu/render/pipeline.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 
 #include <algorithm>
 #include <atomic>
@@ -421,7 +422,8 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.depthTargetFormat = key.depth_format;
   // tw2de (2026-11-08, shadows): tw2de_diag_shadow_test.
   if (key.color_count == 0 && key.depth_format != plume::RenderFormat::UNKNOWN) {
-    static const int32_t test = REXCVAR_GET(tw2de_diag_shadow_test);
+    static std::atomic<uint64_t> test_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+    const int32_t test = rex::OnceValue<int32_t>(test_once_, [&] { return REXCVAR_GET(tw2de_diag_shadow_test); });
     if (test & 1)
       desc.depthClipEnabled = false;
     if (test & 2)

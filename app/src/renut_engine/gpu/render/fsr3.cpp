@@ -17,6 +17,8 @@
 // << 20), images as ids of load/store descriptors written into the same set (Deko3DWriteStorageDescriptor), uniform
 // buffers from the upload ring.
 #include "renut_engine/gpu/render/fsr3.h"
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 
 #include <algorithm>
@@ -233,7 +235,8 @@ State3 g3;
 
 // tw2de_diag_fsr3_frames (2026-11-07): what each FSR run got against what it should get (see the cvar).
 void FramesDiag(const Fsr3SceneInputs &scene, bool reset) {
-  static const bool on = REXCVAR_GET(tw2de_diag_fsr3_frames);
+  static std::atomic<int8_t> on_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool on = rex::OnceFlag(on_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_fsr3_frames)); });
   if (!on)
     return;
   struct S {
@@ -613,7 +616,8 @@ bool Dispatch(plume::RenderCommandList *cmd, PassId id, const Frame &f, uint32_t
   const bool strip = strips > 1 && gx > strips;
   if (!plume::Deko3DDispatchRaw(cmd, p.pipeline.get(), b, strip ? strips : gx, gy, strip ? (gx + strips - 1) / strips : 1))
     return false;
-  static const bool light = !REXCVAR_GET(tw2de_diag_fsr3_full_barriers);
+  static std::atomic<int8_t> light_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool light = rex::OnceFlag(light_once_, [&] { return bool(!REXCVAR_GET(tw2de_diag_fsr3_full_barriers)); });
   plume::Deko3DComputeBarrier(cmd, light);
   return true;
 }
@@ -715,7 +719,8 @@ void Fsr3FrameStartLocked() {
   g3.jitter[1] = jy;
   g3.jitter_ndc[0] = 2.0f * jx / float(rw);
   g3.jitter_ndc[1] = -2.0f * jy / float(rh);
-  static const bool no_jitter = REXCVAR_GET(tw2de_diag_fsr3_no_jitter);
+  static std::atomic<int8_t> no_jitter_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool no_jitter = rex::OnceFlag(no_jitter_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_fsr3_no_jitter)); });
   if (!g3.jitter_on || no_jitter || (g3.diag_flags & 1u)) {
     // Not drawn jittered: FSR's constants say so too (no jitter this frame).
     g3.jitter[0] = g3.jitter[1] = 0.0f;
@@ -940,7 +945,8 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
     return false;
   // tw2de (2026-11-07): RCAS's constant, as xc1fsr: exp2(-stops), adaptive at -0.25 stops (its ADAPTIVE_SHARPNESS),
   // fixed clamped to [-0.25, 0.5].
-  static const int32_t sharpening = REXCVAR_GET(tw2de_fsr3_sharpening);
+  static std::atomic<uint64_t> sharpening_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int32_t sharpening = rex::OnceValue<int32_t>(sharpening_once_, [&] { return REXCVAR_GET(tw2de_fsr3_sharpening); });
   const bool sharpen = sharpening != 0;
   if (sharpen) {
     const float stops = sharpening == 2 ? -0.25f : std::clamp(float(REXCVAR_GET(tw2de_fsr3_sharpness)), -0.25f, 0.5f);
@@ -951,7 +957,8 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
   }
 
   bool ok = true;
-  static const bool skip_passes = REXCVAR_GET(tw2de_diag_fsr3_skip_passes);
+  static std::atomic<int8_t> skip_passes_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool skip_passes = rex::OnceFlag(skip_passes_once_, [&] { return bool(REXCVAR_GET(tw2de_diag_fsr3_skip_passes)); });
   const uint32_t dst_x = (up_w + 7) / 8, dst_y = (up_h + 7) / 8;
   if (!skip_passes) {
   if (reset) {
@@ -987,7 +994,8 @@ bool Fsr3UpscaleLocked(uint32_t color_image, uint32_t width, uint32_t height, Ho
   if (!ok)
     return Fail("a pass");
   // tw2de_fsr3_diag: a texture shown as the output.
-  static const bool diag = REXCVAR_GET(tw2de_fsr3_diag);
+  static std::atomic<int8_t> diag_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool diag = rex::OnceFlag(diag_once_, [&] { return bool(REXCVAR_GET(tw2de_fsr3_diag)); });
   if (skip_passes)
     g3.view = 1;  // tw2de_diag_fsr3_skip_passes: the input as the output
   if (diag || skip_passes) {

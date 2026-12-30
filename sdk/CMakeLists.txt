@@ -174,8 +174,8 @@ set(REXGLUE_FLOOR_VERSION
 rex_version_channel(REXGLUE_VERSION_CHANNEL VERSION "${REXGLUE_FULL_VERSION}")
 
 # Generate version header -- must run after REX_PLATFORM is set
-# Timestamp is set at configure time -- intentionally not updated on every rebuild
-string(TIMESTAMP REXGLUE_BUILD_TIMESTAMP "%Y%m%d_%H%M")
+# tw2de (2026-12-30): no build time in it: nothing read it, and build_switch.py configures at every build, so it compiled
+# rex_app.cpp and linked the ELF again with nothing changed.
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/rex/version.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/include/rex/version.h

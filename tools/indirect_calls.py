@@ -53,7 +53,7 @@ MACROS = MARKER + '''
 #endif
 #endif
 #ifndef REX_CALL_INDIRECT_FUNC_AT
-#if defined(__SWITCH__) || defined(REX_INDIRECT_CENSUS_OFF)
+#if (defined(__SWITCH__) && !defined(REX_INDIRECT_CENSUS_ON)) || defined(REX_INDIRECT_CENSUS_OFF)
 #define REX_CALL_INDIRECT_FUNC_AT(function, site, x) REX_CALL_INDIRECT_FUNC(x)
 #define REX_PROMOTED_CALL(target, function) ((void)0)
 #else
@@ -120,7 +120,13 @@ def main():
             # Only the plain `bctrl` form: the generator's other indirect calls (the forms that save and restore
             # registers around the call, tail calls) are left as they are and not counted.
             m = PLAIN.match(line) or SITE.match(line) or PROMOTED.match(line)
-            if not m or i == 0 or not lines[i - 1].startswith('\t// bctrl'):
+            # tw2de (from FNXF XIII-2's 2026-11-18): this generator writes `ctx.lr = 0x...;` between the comment and the call.
+            if not m or i == 0:
+                continue
+            before = lines[i - 1]
+            if before.startswith('\tctx.lr = 0x') and i >= 2:
+                before = lines[i - 2]
+            if not before.startswith('\t// bctrl'):
                 continue
             site = ordinal
             ordinal += 1

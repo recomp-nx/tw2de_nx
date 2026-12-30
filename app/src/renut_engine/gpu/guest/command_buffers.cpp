@@ -2,6 +2,7 @@
  * @file    gpu/guest/command_buffers.cpp
  */
 #include "renut_engine/gpu/guest/command_buffers.h"
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include "renut_engine/gpu/log.h"
 
 #include <algorithm>
@@ -492,7 +493,8 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   const u32 previous_predication = SetReplayPredicationLocked(predication);
   // tw2de (2026-10-20, tw2de_renut_chain_reuse_replays): this replay's last draw's hint number and the chunks its ops
   // applied since then (draw.h ChainHint). A nested run's draws take numbers too, so the draw after it marks every chunk.
-  static const bool hints = REXCVAR_GET(tw2de_renut_chain_reuse_replays);
+  static std::atomic<int8_t> hints_once_{-1};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const bool hints = rex::OnceFlag(hints_once_, [&] { return bool(REXCVAR_GET(tw2de_renut_chain_reuse_replays)); });
   uint64_t hint_last = 0, hint_plain = 0;
   for (const Op &op : buffer.ops) {
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty);

@@ -7,6 +7,9 @@
 setjmp_address  = 0x82DEA930
 longjmp_address = 0x82DEAC00
 
+# 2026-12-28 (from mf2_nx): dcbt / dcbtst, the cache block touches the game was written with, as host prefetches. A hint: no value changes.
+dcbt_prefetch = true
+
 [functions]
 # First codegen run (2026-11-12, Validate: "target not in any function"). Leaf functions with no .pdata entry.
 "0x829C04D8" = { }  # target of the direct branch at 0x829C12BC (this-adjust thunk at 0x829C12B8); after a b

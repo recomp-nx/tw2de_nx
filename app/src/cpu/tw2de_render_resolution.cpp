@@ -9,6 +9,8 @@
 // is still drawn at 1024x576 (the upscale draw's c0 in the log's [upscale] line stays 1024 x 576), the render size is
 // taken from elsewhere.
 #include <algorithm>
+#include <atomic>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <fmt/format.h>
 #include <string>
 #include <chrono>
@@ -163,7 +165,8 @@ void LogRendererObject(const uint8_t *base) {
 template <void (*Original)(PPCContext &, uint8_t *), uint32_t kBit>
 void WithLayoutSize(PPCContext &ctx, uint8_t *base) {
   LogRendererObject(base);
-  static const uint32_t mask = uint32_t(REXCVAR_GET(tw2de_layout_hooks));
+  static std::atomic<uint64_t> mask_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const uint32_t mask = rex::OnceValue<uint32_t>(mask_once_, [&] { return uint32_t(REXCVAR_GET(tw2de_layout_hooks)); });
   const uint32_t r = tw2de::RenderHeight() != 720 && (mask & kBit) ? LoadParam(base, kRendererObject) : 0;
   if (!r) {
     Original(ctx, base);
@@ -274,7 +277,8 @@ extern "C" REX_FUNC(sub_82668D08) {
                                                 // 0-4096; called from the GUI's 8286F5D0 / 82871D80): at 1600x900 the
                                                 // menus' lines were cut at 1280 target pixels.
                                                 {0x82664268u, 0x82664388u}};
-  static const uint32_t mask = uint32_t(REXCVAR_GET(tw2de_layout_hooks));
+  static std::atomic<uint64_t> mask_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const uint32_t mask = rex::OnceValue<uint32_t>(mask_once_, [&] { return uint32_t(REXCVAR_GET(tw2de_layout_hooks)); });
   const uint32_t lr = uint32_t(ctx.lr);
   const uint32_t r = tw2de::RenderHeight() != 720 && (mask & 16) ? LoadParam(base, kRendererObject) : 0;
   bool gui = false;

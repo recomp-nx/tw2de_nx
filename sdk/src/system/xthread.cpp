@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <rex/once.h>  // tw2de (2026-12-28, from mf2_nx)
 #include <atomic>
 #include <cstdlib>  // tw2de (2026-10-24): switch_guest_thread_cores
 #include <string>
@@ -472,7 +473,8 @@ uint32_t GuestThreadPriorityFor(uint32_t entry) {
 }  // namespace
 
 extern "C" int RexSwitchGuestPriority(void) {
-  static const int priority = std::clamp(int(REXCVAR_GET(switch_guest_priority)), 0x2D, 0x3B);
+  static std::atomic<uint64_t> priority_once_{0};  // tw2de (2026-12-28, from mf2_nx): rex/once.h, no guard
+  const int priority = rex::OnceValue<int>(priority_once_, [&] { return std::clamp(int(REXCVAR_GET(switch_guest_priority)), 0x2D, 0x3B); });
   return priority;
 }
 
@@ -875,6 +877,11 @@ void XThread::Execute() {
   {
     static const bool fixed = [] {
       rex::ppc::g_flush_mode_fixed = REXCVAR_GET(switch_flush_mode_fixed);
+#if defined(REX_FLUSH_MODE_FIXED_CONST)
+      if (!rex::ppc::g_flush_mode_fixed)
+        REXSYS_WARN("[threads] switch_flush_mode_fixed = false ignored: this build has the mode fixed at compile time");
+      rex::ppc::g_flush_mode_fixed = true;
+#endif
       REXSYS_INFO("[threads] switch_flush_mode_fixed: {}", rex::ppc::g_flush_mode_fixed);
       return rex::ppc::g_flush_mode_fixed;
     }();

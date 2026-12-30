@@ -42,3 +42,7 @@ if(WIN32)
 endif()
 
 add_executable(rex::rexglue ALIAS rexglue)
+
+# tw2de (2026-12-30): packs the program for the bootstrapper (sdk/bootstrap), at the packaging (sdk/cmake/rexglue_switch.cmake).
+add_executable(nro_pack ${REXGLUE_ROOT}/bootstrap/nro_pack_tool.cpp)
+rex_config_postfix(nro_pack)

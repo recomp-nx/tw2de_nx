@@ -28,6 +28,8 @@ REXCVAR_DEFINE_INT32(tw2de_slow_frame_profile_ms, 0, "Nuts&Bolts/Profiler",
     "their own (0 = off).")
     .range(0, 1000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tw2de_profile_copies, false, "Game/Diagnostics",
+                    "The profiler also lists who called memcpy / memmove and memcmp (with the system calls' callers)");
 REXCVAR_DEFINE_BOOL(tw2de_profile_inclusive, false, "Nuts&Bolts/Profiler",
     "[Switch] With tw2de_cpu_profiler: the main thread's call chains while it runs game code, so each report also "
     "says under which callers its time goes (tools/switch-cpu-profile.py --inclusive). Each of its samples reads up to "
@@ -154,6 +156,7 @@ void Start() {
     return;
   os::switch_cpu_profiler::SetSlowFrameThreshold(
       static_cast<uint32_t>(REXCVAR_GET(tw2de_slow_frame_profile_ms)));
+  os::switch_cpu_profiler::SetCopies(REXCVAR_GET(tw2de_profile_copies));
   os::switch_cpu_profiler::SetInclusive(REXCVAR_GET(tw2de_profile_inclusive));
   os::switch_cpu_profiler::Start(REXCVAR_GET(tw2de_cpu_profiler));
   os::switch_stall_watch::Start(static_cast<double>(REXCVAR_GET(tw2de_stall_watch_seconds)));

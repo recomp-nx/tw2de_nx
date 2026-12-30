@@ -157,6 +157,8 @@ namespace plume {
     // Debug builds: the first operations of each kind, logged (what the frame is made of).
     static std::atomic<uint32_t> g_traceClears{0}, g_traceCopies{0}, g_traceTargets{0};
 
+    Deko3DWritten g_deko3dWritten;  // tw2de (2026-12-29)
+
     // ---- Deko3DCommandList
 
     static void addMemoryCallback(void *user, DkCmdBuf, size_t minimum) {
@@ -242,6 +244,9 @@ namespace plume {
         graphicsPipeline = nullptr;
         computePipeline = nullptr;
         boundStateHash = 0;
+        drawnPipeline = nullptr;  // tw2de (2026-12-29)
+        nextRepeats = false;
+        meshStream = {0, 0};
         boundShaders[0] = boundShaders[1] = boundShaders[2] = nullptr;
         std::fill(std::begin(boundGroups), std::end(boundGroups), 0);
         extraWriteMask = 0;
@@ -419,6 +424,10 @@ namespace plume {
     }
 
     void Deko3DFlushToMemory(RenderCommandList *list) {
+        if (g_deko3dWritten.list && list == g_deko3dWritten.list) {
+            g_deko3dWritten.to->flushToMemory();
+            return;
+        }
         Deko3DCommandList *l = static_cast<Deko3DCommandList *>(list);
         if (!l)
             return;
@@ -600,16 +609,77 @@ namespace plume {
         ++statDraws;
     }
 
-    void Deko3DCommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
-        if (!graphicsPipeline || !graphicsPipeline->valid || !indexAddress)
+    // tw2de (2026-12-28, from mf2_nx): see Deko3DDrawInstancedIndirect.
+    void Deko3DCommandList::drawIndirect(uint64_t params) {
+        if (!graphicsPipeline || !graphicsPipeline->valid || !params)
             return;
         flushDescriptorInvalidate();
         bindGraphicsBuffers();
         if (graphicsPipeline->boundTextures)
             bindTextures();
         beforeWork();
+        dkCmdBufDrawIndirect(cmd, graphicsPipeline->primitive, params);
+        ++statDraws;
+    }
+
+    void Deko3DDrawInstancedIndirect(RenderCommandList *commandList, uint64_t params) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->drawIndirect(params);
+            return;
+        }
+        if (Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList))
+            cl->drawIndirect(params);
+    }
+
+    void Deko3DCommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
+        if (!graphicsPipeline || !graphicsPipeline->valid || !indexAddress)
+            return;
+        flushDescriptorInvalidate();
+        const bool repeats = nextRepeats && drawnPipeline == graphicsPipeline;
+        nextRepeats = false;
+        if (!repeats) {
+            bindGraphicsBuffers();
+            if (graphicsPipeline->boundTextures)
+                bindTextures();
+            drawnPipeline = graphicsPipeline;
+        }
+        beforeWork();
         dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
         ++statDraws;
+    }
+
+    void Deko3DDrawMesh(RenderCommandList *commandList, const Deko3DMesh &mesh) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->mesh(mesh);
+            return;
+        }
+        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
+        const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(mesh.stream.buffer.ref);
+        const DkBufExtents e = (b && b->block) ? DkBufExtents{b->gpu + mesh.stream.buffer.offset, std::max<uint32_t>(mesh.stream.size, 4)}
+                                               : DkBufExtents{cl->device->zeroAddr, Deko3DDevice::ZeroSize};
+        if (e.addr != cl->meshStream.addr || e.size != cl->meshStream.size) {
+            dkCmdBufBindVtxBuffers(cl->cmd, 0, &e, 1);
+            cl->meshStream = e;
+        }
+        cl->Deko3DCommandList::setIndexBuffer(&mesh.indices);
+        if (mesh.repeats)
+            cl->nextRepeats = true;
+        cl->Deko3DCommandList::drawIndexedInstanced(mesh.indexCount, mesh.instanceCount, 0, 0, 0);
+    }
+
+    void *Deko3DPushUniformSpace(RenderCommandList *commandList, uint64_t address, uint32_t uboSize, uint32_t offset, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list)
+            return g_deko3dWritten.to->pushUniformSpace(address, uboSize, offset, size);
+        return nullptr;
+    }
+
+    void Deko3DNextDrawRepeats(RenderCommandList *commandList) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->nextRepeats();
+            return;
+        }
+        if (Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList))
+            cl->nextRepeats = true;
     }
 
     void Deko3DCommandList::setPipeline(const RenderPipeline *pipeline) {
@@ -873,6 +943,8 @@ namespace plume {
         }
         if (count)
             dkCmdBufBindVtxBuffers(cmd, startSlot, extents, count);
+        if (startSlot == 0)
+            meshStream = {0, 0};
     }
 
     // ViewportTransform registers (method 0x280 + 8 * viewport): ScaleY at +1, TranslateY at +4.
@@ -1264,6 +1336,10 @@ namespace plume {
     }
 
     bool Deko3DBindMemExport(RenderCommandList *commandList, const RenderBuffer *buffer) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->memExport(buffer);
+            return buffer != nullptr;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(buffer);
         if (!cl || !b || !b->block)
@@ -1279,6 +1355,10 @@ namespace plume {
     }
 
     bool Deko3DBindFetchData(RenderCommandList *commandList, uint64_t address, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->fetchData(address, size);
+            return address != 0;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl || !address)
             return false;
@@ -1293,6 +1373,10 @@ namespace plume {
     }
 
     bool Deko3DBindStorage(RenderCommandList *commandList, uint32_t slot, uint64_t address, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->storage(slot, address, size);
+            return address != 0 && slot < 14;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl || !address || slot >= 14)
             return false;
@@ -1306,6 +1390,10 @@ namespace plume {
     }
 
     bool Deko3DBindUniform(RenderCommandList *commandList, uint32_t slot, uint64_t address, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->uniform(slot, address, size);
+            return address != 0 && slot < 16;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl || !address || slot >= 16)
             return false;
@@ -1314,12 +1402,17 @@ namespace plume {
             cl->graphicsUbo[slot] = e;
             cl->graphicsUboValid |= 1u << slot;
             cl->uboBoundStages[slot] = 0;
+            cl->drawnPipeline = nullptr;  // tw2de (2026-12-29)
         }
         return true;
     }
 
     bool Deko3DDispatchRaw(RenderCommandList *commandList, const RenderPipeline *computePipeline, const Deko3DRawBinds &b,
                            uint32_t x, uint32_t y, uint32_t z) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->dispatchRaw(computePipeline, b, x, y, z);
+            return true;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         const Deko3DPipeline *base = static_cast<const Deko3DPipeline *>(computePipeline);
         if (!cl || !base || base->type != Deko3DPipeline::Type::Compute)
@@ -1353,6 +1446,10 @@ namespace plume {
     }
 
     void Deko3DComputeBarrier(RenderCommandList *commandList, bool light) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->computeBarrier(light);
+            return;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         // DkBarrier_Full: the only barrier that waits for compute jobs (Primitives waits for draws only; with it the FSR 3
         // passes read the previous pass's images before all of its groups had written them: 8x8 blocks of stale texels
@@ -1365,7 +1462,22 @@ namespace plume {
                             light ? (DkInvalidateFlags_Image | DkInvalidateFlags_Shader) : DkInvalidateFlags_Image);
     }
 
+    void Deko3DCopySharedWords(RenderCommandList *commandList, const void *cpu, uint32_t size) {
+        constexpr uint32_t kMost = 4096;
+        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
+        if (!cl->sharedCopy)
+            cl->sharedCopy = std::make_unique<uint8_t[]>(kMost);
+        size = std::min(size, kMost);
+        memcpy(cl->sharedCopy.get(), cpu, size);
+        cl->sharedWords = cl->sharedCopy.get();
+        cl->sharedWordsSize = size;
+    }
+
     bool Deko3DSetExtraWriteMask(RenderCommandList *commandList, uint32_t mask) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->extraWriteMask(mask);
+            return true;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl)
             return false;
@@ -1386,6 +1498,10 @@ namespace plume {
 
     bool Deko3DPushUniform(RenderCommandList *commandList, uint64_t address, uint32_t uboSize, uint32_t offset,
                            const void *data, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->pushUniform(address, uboSize, offset, data, size);
+            return true;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl || !address || !size || offset + size > uboSize)
             return false;
@@ -1395,6 +1511,8 @@ namespace plume {
         // present after it failed). The callers' buffers are laid out 256 bytes apart (draw.cpp kPushedFloatStride),
         // so the rounded size stays in them.
         uboSize = alignUp(uboSize, uint32_t(DK_UNIFORM_BUF_ALIGNMENT));
+        if (cl->sharedCopy && cl->sharedWords == cl->sharedCopy.get() && address == cl->graphicsUbo[2].addr && offset + size <= cl->sharedWordsSize)
+            memcpy(cl->sharedCopy.get() + offset, data, size);  // tw2de (2026-12-29)
         // Pipelined: the draws recorded before it read the old values (as setGraphicsPushConstants' updates). In pieces
         // of at most 1 KB: Ryujinx stages one update packet in a 512-word buffer and throws on a longer one (emulator
         // run 60: "Destination is too short" in ConstantBufferUpdater.Update, the GPU thread gone); the console takes
@@ -1410,6 +1528,10 @@ namespace plume {
     }
 
     bool Deko3DSetSharedWords(RenderCommandList *commandList, const void *cpu, uint32_t size) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->sharedWords(cpu, size);
+            return true;
+        }
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl)
             return false;
@@ -1421,6 +1543,10 @@ namespace plume {
     }
 
     bool Deko3DSetBlendConstant(RenderCommandList *commandList, const float rgba[4]) {
+        if (g_deko3dWritten.list && commandList == g_deko3dWritten.list) {
+            g_deko3dWritten.to->blendConstant(rgba);
+            return true;
+        }
         if (!commandList)
             return false;
         static_cast<Deko3DCommandList *>(commandList)->setBlendConstant(rgba);
@@ -1609,7 +1735,9 @@ namespace plume {
             t->ownsMemory = false;
             DkImageLayoutMaker m;
             dkImageLayoutMakerDefaults(&m, device->dk);
-            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression | DkImageFlags_Usage2DEngine;
+            // 2026-12-28, from mf2_nx: no DkImageFlags_HwCompression, or deko3d decompresses each image at its present (a GPU
+            // pass over the whole image, in no timestamp).
+            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
             m.format = format;
             m.dimensions[0] = w;
             m.dimensions[1] = h;

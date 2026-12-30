@@ -28,7 +28,7 @@ size_t ReadDir(const std::string &dir) {
     return 0;
   while (dirent *e = readdir(d)) {
     const std::string name = e->d_name;
-    if (name == "." || name == "..")
+    if (name == "." || name == ".." || name == "program.npk")  // (this program itself, packed: sdk/bootstrap)
       continue;
     const std::string relative = dir + name;
     if (e->d_type == DT_DIR) {
