@@ -49,8 +49,22 @@ if(TW2DE_LTO)
     # with each function too): no fused multiply-add (the guest's float results), no outline atomics.
     add_link_options(-flto=auto ${TW2DE_OPT_FLAG} -fipa-pta -ffp-contract=off -fno-strict-aliasing
                      -mno-outline-atomics)
+    # tw2de (2026-12-30, from mf2_nx 2026-12-20): GCC 15's incremental LTO (devkitA64 is GCC 16.1). The link's
+    # code generation (LTRANS) results are cached per partition in <build folder>/lto-cache, a folder that must exist
+    # (made here, at configure time); a partition the next link produces again is taken from the cache instead of
+    # being compiled. The whole-program analysis (WPA, one thread, with -fipa-pta) still runs at every link.
+    # -flto-partition=cache: GCC's partitioning made for the cache (related symbols kept together, so a small change
+    # touches few partitions); the default is "balanced". -flto-incremental-cache-size: entries (one a partition)
+    # after which the oldest are pruned, a soft limit: 512 is about four links' partitions (128 each by default).
+    # Several links may share the cache (GCC locks it). TW2DE_LTO_INCREMENTAL=OFF: the links as before.
+    option(TW2DE_LTO_INCREMENTAL "With TW2DE_LTO: cache the link's code generation per partition (GCC -flto-incremental)" ON)
+    if(TW2DE_LTO_INCREMENTAL)
+        set(TW2DE_LTO_CACHE "${CMAKE_BINARY_DIR}/lto-cache")
+        file(MAKE_DIRECTORY "${TW2DE_LTO_CACHE}")
+        add_link_options("-flto-incremental=${TW2DE_LTO_CACHE}" -flto-incremental-cache-size=512 -flto-partition=cache)
+    endif()
 endif()
-message(STATUS "tw2de: optimisation ${TW2DE_OPT_FLAG}, link-time optimisation ${TW2DE_LTO}")
+message(STATUS "tw2de: optimisation ${TW2DE_OPT_FLAG}, link-time optimisation ${TW2DE_LTO} (incremental: ${TW2DE_LTO_INCREMENTAL})")
 
 # tw2de (2026-10-21): profile-guided optimisation (src/pgo_switch.h). TW2DE_PGO=generate: every target (set before the SDK is added, so its targets too) compiled
 # and linked with -fprofile-generate (the counts go to /switch/tw2de_nx/pgo on the SD card); TW2DE_PGO=use: with
@@ -293,9 +307,7 @@ if(EXISTS "${TW2DE_ICON_PNG}")
         DEPENDS "${TW2DE_ICON_PNG}" "${TW2DE_ICON_SCRIPT}"
         COMMENT "Making the NRO's icon from app/icon/icon.png"
         VERBATIM)
-    add_custom_target(tw2de_icon DEPENDS "${TW2DE_ICON}")
-    add_dependencies(tw2de tw2de_icon)
-    set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")
+    set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")  # tw2de (2026-12-30): a dependency of the NRO's step, not of the link
 elseif(EXISTS "${TW2DE_ICON}")
     set(TW2DE_ICON_ARG ICON "${TW2DE_ICON}")
 endif()
@@ -304,8 +316,8 @@ if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/icon")
 endif()
 # tw2de (2026-11-06): the port's own files in the NRO's romfs (src/tw2de_romfs.h): the repository's tex folder
 # as romfs:/tex, and Renut's own shaders' DKSH (made with uam at build time: gpu.cmake renut_host_shader) as
-# romfs:/shaders. Copied into a staging folder before each packaging; a changed or new file in tex relinks
-# (LINK_DEPENDS, the folder a configure dependency), a changed shader is compiled again (a dependency of the target).
+# romfs:/shaders. Copied into a staging folder before each packaging; a changed or new file in tex, or a
+# changed shader, packs the NRO again (the folder is a configure dependency).
 # Not game data: that never goes in the NRO (the game's shaders are translated and compiled on the console).
 set(TW2DE_TEX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tex")
 set(TW2DE_ROMFS_DIR "${CMAKE_CURRENT_BINARY_DIR}/romfs")
@@ -317,7 +329,6 @@ if(IS_DIRECTORY "${TW2DE_TEX_DIR}" OR TW2DE_ROMFS_SHADER_FILES)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${TW2DE_ROMFS_DIR}")
     if(IS_DIRECTORY "${TW2DE_TEX_DIR}")
         file(GLOB TW2DE_TEX_FILES CONFIGURE_DEPENDS "${TW2DE_TEX_DIR}/*")
-        set_property(TARGET tw2de APPEND PROPERTY LINK_DEPENDS ${TW2DE_TEX_FILES})
         list(APPEND TW2DE_ROMFS_STAGE
             COMMAND "${CMAKE_COMMAND}" -E copy_directory "${TW2DE_TEX_DIR}" "${TW2DE_ROMFS_DIR}/tex")
     endif()
@@ -328,10 +339,15 @@ if(IS_DIRECTORY "${TW2DE_TEX_DIR}" OR TW2DE_ROMFS_SHADER_FILES)
     else()
         message(STATUS "tw2de: no TW2DE_UAM (the PC uam, build_switch.py): Renut's shaders are compiled on the console")
     endif()
-    add_custom_command(TARGET tw2de POST_BUILD ${TW2DE_ROMFS_STAGE}
+    # tw2de (2026-12-30, from mf2_nx): staged in a step of its own (a stamp file), before the NRO's step and not after the
+    # link: a changed shader or tex file packs the NRO again with no link.
+    set(TW2DE_ROMFS_STAMP "${CMAKE_CURRENT_BINARY_DIR}/romfs.stamp")
+    add_custom_command(OUTPUT "${TW2DE_ROMFS_STAMP}" ${TW2DE_ROMFS_STAGE}
+        COMMAND "${CMAKE_COMMAND}" -E touch "${TW2DE_ROMFS_STAMP}"
+        DEPENDS ${TW2DE_TEX_FILES} ${TW2DE_ROMFS_SHADER_FILES}
         COMMENT "Staging the NRO's romfs (tex, shaders)"
         VERBATIM)
-    set(TW2DE_ROMFS_ARG ROMFS "${TW2DE_ROMFS_DIR}")
+    set(TW2DE_ROMFS_ARG ROMFS "${TW2DE_ROMFS_DIR}" ROMFS_DEPENDS "${TW2DE_ROMFS_STAMP}")
 endif()
 rexglue_switch_add_nro(tw2de
     NAME "TW2DE NX"

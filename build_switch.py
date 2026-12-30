@@ -789,6 +789,10 @@ def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, por
     want += ' portable-fp' if portable_fp else ''  # tw2de (2026-11-01): a change reconfigures
     want += ' bootstrap=1'  # tw2de (2026-12-30)
     want += ' uam=' + uam  # tw2de (2026-11-06): the PC uam (build_host_uam), or none: a change reconfigures
+    # tw2de (2026-12-30, from mf2_nx): the NRO's icon (app/icon/icon.png, else icon.jpg): a new or removed one configures
+    # again; only the NRO is packed again (sdk/cmake/rexglue_switch.cmake: the NRO's own step, no link).
+    icon = next((n for n in ('icon.png', 'icon.jpg') if os.path.isfile(os.path.join(APP, 'icon', n))), 'none')
+    want += ' icon=' + icon
     if not os.path.isfile(os.path.join(build, 'build.ninja')) or want != old_mode:
         run(['cmake', '-S', cmake_path(APP), '-B', cmake_path(build), '-G', 'Ninja',
              '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_TOOLCHAIN_FILE=' + cmake_path(TOOLCHAIN),
