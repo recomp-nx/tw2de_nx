@@ -7,6 +7,8 @@ If you want to contribute, you can send me `tw2de_variants.txt` and `pipeline_li
 
 Game was confirmed fully playable: https://github.com/recomp-nx/tw2de_nx/issues/6#issuecomment-7048168547
 
+## If you are using emulator, build included in zip may not work for you. Use tw2de_for_emu.nro then instead of NRO included in zip!
+
 ## Additions over the Xbox 360 release
 
 A settings menu at the first start (smash A button after launching homebrew to show it again), with separate graphics settings for handheld and docked:
