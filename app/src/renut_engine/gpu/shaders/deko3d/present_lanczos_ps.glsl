@@ -23,7 +23,9 @@ layout(location = 0) out vec4 out_var_SV_Target0;
 // present_ps.glsl's gamma (param0 the power, param1 a ramp texture's slot or 0) and opaque alpha.
 vec4 PresentGamma(vec4 c)
 {
-    vec3 g = pow(clamp(c.xyz, vec3(0.0), vec3(1.0)), vec3(g_Push.param0));
+    vec3 g = clamp(c.xyz, vec3(0.0), vec3(1.0));
+    if (g_Push.param0 != 1.0)
+        g = pow(g, vec3(g_Push.param0));
     uint ramp = floatBitsToUint(g_Push.param1);
     if (ramp != 0u) {
         ivec3 i = ivec3(roundEven(clamp(g, vec3(0.0), vec3(1.0)) * 255.0));

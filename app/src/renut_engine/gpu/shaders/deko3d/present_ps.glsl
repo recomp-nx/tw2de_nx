@@ -24,7 +24,9 @@ void main()
     uint _17 = g_Push.textureIndex;
     uint _20 = g_Push.samplerIndex;
     vec4 _65 = texture((sampler2D(dkh(_17, _20))), in_var_TEXCOORD0);
-    vec3 _71 = pow(clamp(_65.xyz, vec3(0.0), vec3(1.0)), vec3(g_Push.param0));
+    vec3 _71 = clamp(_65.xyz, vec3(0.0), vec3(1.0));
+    if (g_Push.param0 != 1.0)
+        _71 = pow(_71, vec3(g_Push.param0));
     uint _75 = floatBitsToUint(g_Push.param1);
     vec4 _102;
     if (_75 != 0u)

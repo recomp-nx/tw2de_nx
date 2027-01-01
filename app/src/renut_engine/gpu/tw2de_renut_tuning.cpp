@@ -1456,22 +1456,10 @@ static bool FrameDumpComboPressed() {
 
 // tw2de (2026-11-11): every thread's stack on request, into log/rex_stall.log (RexStallDumpNote: the stall
 // watchdog's dump, which fires only when frames stop): for a game stuck while it still draws (a battle's results that
-// never come). The file stall_dump_now next to the executable (written over sys-botbase; removed), or L + R + ZL + ZR
-// pressed together on any controller. Looked for once a second, always (one stat a second).
+// never come): L + R + ZL + ZR pressed together on any controller.
 extern "C" void RexStallDumpNote(const char *note);
 static void StallDumpOnRequest() {
-  static auto last_look = std::chrono::steady_clock::time_point{};
-  const auto now = std::chrono::steady_clock::now();
   bool go = false;
-  if (now - last_look >= std::chrono::seconds(1)) {
-    last_look = now;
-    std::error_code ec;
-    const std::filesystem::path trigger = NextToExecutable("stall_dump_now");
-    if (std::filesystem::exists(trigger, ec)) {
-      std::filesystem::remove(trigger, ec);
-      go = true;
-    }
-  }
 #if REX_PLATFORM_SWITCH
   static PadState pad;
   static bool ready = false;
@@ -1485,7 +1473,7 @@ static void StallDumpOnRequest() {
     go = true;
 #endif
   if (go) {
-    REXLOG_INFO("[stall] thread dump on request (stall_dump_now / L + R + ZL + ZR): log/rex_stall.log");
+    REXLOG_INFO("[stall] thread dump on request (L + R + ZL + ZR): log/rex_stall.log");
     RexStallDumpNote("on request");
     // Each guest thread's guest call chain: its r1 (current while it waits in a kernel call: the import reads its
     // arguments from the context), then the back chain ([sp]) and each frame's saved lr ([back - 8]).
